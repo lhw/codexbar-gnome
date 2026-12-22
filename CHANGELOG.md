@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/lhw/codexbar-gnome/compare/v1.3.0...v2.0.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* the extension no longer runs the codexbar CLI. Start `codexbar serve` and set its URL and token in Settings; the default is
+
+### Features
+
+* read usage and cost from codexbar serve ([#19](https://github.com/lhw/codexbar-gnome/issues/19)) ([2ee2a26](https://github.com/lhw/codexbar-gnome/commit/2ee2a26bc4baa9aac3b5910fdf7716bd18bee9f0))
+
 ## [1.3.0](https://github.com/lhw/codexbar-gnome/compare/v1.2.2...v1.3.0) (2026-11-07)
 
 

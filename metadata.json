@@ -1,6 +1,6 @@
 {
   "uuid": "codexbar-gnome@lhw",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "name": "CodexBar",
   "description": "AI provider usage limits in the GNOME panel, from codexbar serve. Fork of InledGroup/codexbar-gnome.",
   "shell-version": [
