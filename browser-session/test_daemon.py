@@ -1,5 +1,6 @@
 import importlib.util
 import datetime as dt
+import http.client
 import io
 import json
 import contextlib
@@ -80,13 +81,10 @@ class DaemonTests(unittest.TestCase):
                                              "metadata": {"stats_error": "unavailable"}}, today)
 
     def test_codex_optional_histories_are_independent_and_never_cache_credentials(self):
-        usage = {"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 60}}}
         session = {"accessToken": "bearer-secret", "user": {"email": "owner@example.com"}}
         calls = []
         def request(url, auth, **kwargs):
             calls.append((url, auth, kwargs))
-            if url.endswith("wham/usage"):
-                return usage
             if url.endswith("/api/auth/session"):
                 return session
             if url.endswith("profiles/me"):
@@ -100,25 +98,57 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(len(result["creditHistory"]["daily"]), 30)
         self.assertEqual(result["creditHistory"]["events"], [])
         self.assertEqual(calls[-1][2]["headers"]["x-openai-codex-usage-categories"], "1")
-        self.assertTrue(all(call[1] == "bearer-secret" for call in calls[2:]))
+        self.assertTrue(all(call[1] == "bearer-secret" for call in calls[1:]))
+        self.assertFalse(any(call[0].endswith("wham/usage") for call in calls))
+        self.assertEqual(result["emailHash"], daemon.email_fingerprint("owner@example.com"))
         serialized = json.dumps(result)
+        self.assertNotIn("owner@example.com", serialized)
         self.assertNotIn("bearer-secret", serialized)
         self.assertNotIn("cookie-secret", serialized)
         self.assertNotIn("private@example.com", serialized)
 
-    def test_codex_history_failures_do_not_discard_quota(self):
+    def test_codex_one_history_failure_keeps_the_other_and_two_report_the_cause(self):
+        session = {"accessToken": "bearer", "user": {"email": "owner@example.com"}}
+        failing = {"profiles/me"}
         def request(url, *_args, **_kwargs):
-            if url.endswith("wham/usage"):
-                return {"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 60}}}
             if url.endswith("/api/auth/session"):
-                return {"user": {"email": "owner@example.com"}}
-            raise daemon.SessionError("private server detail", status=403)
+                return session
+            if any(url.endswith(path) for path in failing):
+                raise daemon.SessionError("provider access denied", status=403, code="access-denied")
+            return {"data": []}
         with patch.object(daemon, "request_json", side_effect=request):
-            result = daemon.codex({"session": "cookie"}, expected_email="owner@example.com")
-        self.assertEqual(result["windows"][0]["usedPercent"], 1)
-        self.assertEqual(result["activityHistoryError"], "Token activity unavailable")
-        self.assertEqual(result["creditHistoryError"], "Credit history unavailable")
-        self.assertNotIn("private server detail", json.dumps(result))
+            result = daemon.codex({"session": "cookie"})
+            self.assertEqual(result["activityHistoryError"], "Token activity unavailable")
+            self.assertEqual(result["creditHistory"]["events"], [])
+            failing.add("credit-usage-events")
+            with self.assertRaises(daemon.SessionError) as raised:
+                daemon.codex({"session": "cookie"})
+            self.assertEqual(raised.exception.error_code, "access-denied")
+
+    def test_codex_requires_a_bearer_and_matching_email(self):
+        session = {"user": {"email": "owner@example.com"}}
+        with patch.object(daemon, "request_json", return_value=session) as request:
+            with self.assertRaises(daemon.SessionError) as raised:
+                daemon.codex({"session": "cookie"})
+            self.assertEqual(raised.exception.error_code, "session-invalid")
+            session["accessToken"] = "bearer"
+            with self.assertRaisesRegex(daemon.SessionError, "does not match"):
+                daemon.codex({"session": "cookie"}, "other@example.com")
+            self.assertTrue(all(call.args[0].endswith("/api/auth/session") for call in request.call_args_list))
+
+    def test_read_timeouts_and_truncated_bodies_are_network_errors(self):
+        class Response:
+            status = 200
+            def __init__(self, error): self.error = error
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self, _size): raise self.error
+        for error in (TimeoutError("slow"), http.client.IncompleteRead(b"private")):
+            with patch.object(daemon, "HTTP") as opener:
+                opener.open.return_value = Response(error)
+                with self.assertRaises(daemon.SessionError) as raised:
+                    daemon.request_json("https://provider.test", "secret")
+                self.assertEqual(raised.exception.error_code, "network-error")
 
     def test_opencode_console_usage_normalizes_verified_payload_and_bounds(self):
         now = dt.datetime(2026, 10, 8, 12, tzinfo=dt.timezone.utc)
@@ -382,7 +412,7 @@ class DaemonTests(unittest.TestCase):
         finally:
             daemon.HTTP = old
 
-    def test_http_failures_have_safe_recovery_codes_in_both_request_helpers(self):
+    def test_http_failures_have_safe_recovery_codes(self):
         old = daemon.HTTP
         class Failed:
             def __init__(self, code, headers=None): self.code, self.headers = code, headers or {}
@@ -392,13 +422,11 @@ class DaemonTests(unittest.TestCase):
         try:
             for code, headers, expected in ((401, {}, "session-invalid"), (403, {}, "access-denied"),
                     (403, {"cf-mitigated": "challenge"}, "cloudflare-challenge")):
-                for call in (lambda: daemon.request_json("https://provider.test", "secret"),
-                             lambda: daemon.opencode_server_text({}, "id")):
-                    daemon.HTTP = Failed(code, headers)
-                    with self.assertRaises(daemon.SessionError) as raised:
-                        call()
-                    self.assertEqual(raised.exception.error_code, expected)
-                    self.assertNotIn("private response", str(raised.exception))
+                daemon.HTTP = Failed(code, headers)
+                with self.assertRaises(daemon.SessionError) as raised:
+                    daemon.request_json("https://provider.test", "secret")
+                self.assertEqual(raised.exception.error_code, expected)
+                self.assertNotIn("private response", str(raised.exception))
         finally:
             daemon.HTTP = old
 
@@ -481,184 +509,58 @@ class DaemonTests(unittest.TestCase):
             daemon.HTTP = old
 
     def test_codex_challenge_only_falls_back_when_configured(self):
-        old_request, old_solver = daemon.request_json, daemon.flaresolverr_json
-        calls = []
+        solver_url = "http://127.0.0.1:8191/v1"
+        challenge = daemon.SessionError("Cloudflare challenge", status=403, code="cloudflare-challenge")
+        solved = ({"user": {"email": "a@example.com"}, "accessToken": "test-bearer"},
+                  {"cf_clearance": "test"}, "Solver browser")
+        api_blocked = False
         def request(url, *_args, **_kwargs):
-            if url.endswith("wham/usage"):
-                raise daemon.SessionError("Cloudflare challenge", status=403)
-            return {"user": {"email": "a@example.com"}}
-        try:
-            daemon.request_json = request
-            daemon.flaresolverr_json = lambda *args: (calls.append(args) or ({"user": {"email": "a@example.com"}, "accessToken": "test-bearer"}, {}, "Solver browser"))
-            with self.assertRaises(daemon.SessionError): daemon.codex({"session": "cookie"})
-            self.assertEqual(calls, [])
-            attempts = []
-            def retry_request(url, *_args, **_kwargs):
-                if "profiles/me" in url or "credit-usage-events" in url:
-                    return {}
-                if url.endswith("wham/usage"):
-                    attempts.append(url)
-                    if len(attempts) == 1:
-                        raise daemon.SessionError("Cloudflare challenge", status=403)
-                    self.assertEqual(_args, ("test-bearer",))
-                    self.assertEqual(_kwargs["headers"]["User-Agent"], "Solver browser")
-                    return {"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 60}}}
-                return {"user": {"email": "a@example.com"}}
-            daemon.request_json = retry_request
-            daemon.codex({"session": "cookie"}, flaresolverr_url="http://127.0.0.1:8191/v1")
-            self.assertEqual(len(calls), 1)
-            attempts.clear()
+            if url.endswith("/api/auth/session") or api_blocked:
+                raise challenge
+            return {"data": []}
+        with patch.object(daemon, "request_json", side_effect=request) as requests, \
+                patch.object(daemon, "flaresolverr_json", return_value=solved) as solver:
             with self.assertRaises(daemon.SessionError):
-                daemon.codex({"session": "cookie"}, expected_email="other@example.com",
-                             flaresolverr_url="http://127.0.0.1:8191/v1")
-            self.assertEqual(len(attempts), 1)
-            def rejected(*args, **kwargs):
-                raise daemon.SessionError("browser session expired or rejected", status=403)
-            daemon.request_json = rejected
-            calls.clear()
-            with self.assertRaises(daemon.SessionError):
-                daemon.codex({"session": "cookie"}, flaresolverr_url="http://127.0.0.1:8191/v1")
-            self.assertEqual(calls, [])
-        finally:
-            daemon.request_json, daemon.flaresolverr_json = old_request, old_solver
-
-    def test_codex_unauthorized_then_session_challenge_uses_solver(self):
-        usage = {"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 60}}}
-        session = {"accessToken": "test-bearer", "user": {"email": "a@example.com"}}
-        def request_side_effect(url, *_args, **_kwargs):
-            if url.endswith("/api/auth/session"):
-                raise daemon.SessionError("Cloudflare challenge", status=403)
-            if url.endswith("wham/usage"):
-                if not getattr(request_side_effect, "failed_usage", False):
-                    request_side_effect.failed_usage = True
-                    raise daemon.SessionError("unauthorized", status=401)
-                return usage
-            return {}
-        with patch.object(daemon, "request_json", side_effect=request_side_effect) as request, \
-                patch.object(daemon, "flaresolverr_json", return_value=(session, {"cf_clearance": "test"}, "Solver browser")) as solver:
-            daemon.codex({"session": "cookie"}, flaresolverr_url="http://127.0.0.1:8191/v1")
+                daemon.codex({"session": "cookie"})
+            solver.assert_not_called()
+            daemon.codex({"session": "cookie"}, flaresolverr_url=solver_url)
             self.assertEqual(solver.call_count, 1)
-            retried = next(call for call in request.call_args_list if call.args[0].endswith("wham/usage") and isinstance(call.args[1], str))
-            self.assertEqual(retried.args[1], "test-bearer")
-            self.assertEqual(retried.kwargs["headers"]["User-Agent"], "Solver browser")
-
-    def test_opencode_console_normalizes_meter_and_optional_balance(self):
-        old = daemon.request_json
-        responses = [
-            [{"id": "org_private"}],
-            {"access": {"endsAt": "2030-01-01T00:00:00Z", "meters": {
-                "fiveHour": {"usedMicroCents": "25000000", "limitMicroCents": "100000000", "resetsAt": "2030-01-01T00:00:00Z"},
-                "week": {"usedMicroCents": 50000000, "limitMicroCents": 200000000}, "month": None}}},
-            {"mode": "pay-as-you-go", "balanceMicroCents": "-25000000"},
-        ]
-        try:
-            daemon.request_json = lambda *args, **kwargs: responses.pop(0) if "usage/" not in args[0] else (_ for _ in ()).throw(daemon.SessionError("optional unavailable"))
-            result = daemon.opencode({"__Host-console_session": "secret"})
-            self.assertEqual([w["usedPercent"] for w in result["windows"]], [25, 25])
-            self.assertEqual(result["balanceUSD"], -0.25)
-            self.assertNotIn("org_private", json.dumps(result))
-            self.assertNotIn("secret", json.dumps(result))
-            self.assertEqual(result["consoleUsageError"], "Usage history unavailable")
-        finally:
-            daemon.request_json = old
-
-    def test_opencode_legacy_server_function_normalizes_verified_meters(self):
-        text = json.dumps({"data": {"rollingUsage": {"usagePercent": 12, "resetInSec": 3600},
-                                     "weeklyUsage": {"usagePercent": 44, "resetInSec": 86400}}})
-        result = daemon.parse_opencode_legacy(text)
-        self.assertEqual([window["usedPercent"] for window in result["windows"]], [12, 44])
-        self.assertEqual(result["windows"][0]["label"], "5 hours")
-        with self.assertRaises(daemon.SessionError):
-            daemon.parse_opencode_legacy('{"rollingUsage":{"usagePercent":12,"resetInSec":10}}')
-
-    def test_opencode_legacy_requires_unique_workspace_and_falls_back_to_post(self):
-        old = daemon.opencode_server_text
-        calls = []
-        payload = 'const x = { rollingUsage: { usagePercent: 10, resetInSec: 20 }, weeklyUsage: { usagePercent: 30, resetInSec: 40 } };'
-        try:
-            def fake(_cookies, server_id, *, args=None, referer="https://opencode.ai", method="GET"):
-                calls.append((server_id, args, referer, method))
-                if len(calls) == 1:
-                    return '[{"id":"wrk_test123"}]'
-                return payload if method == "POST" else "unsupported response"
-            daemon.opencode_server_text = fake
-            result = daemon.opencode_legacy({"auth": "session"})
-            self.assertTrue(result["legacy"])
-            self.assertEqual([call[3] for call in calls], ["GET", "GET", "POST"])
-            self.assertEqual(calls[1][1], ["wrk_test123"])
-            self.assertEqual(calls[2][2], "https://opencode.ai/workspace/wrk_test123/go")
-            daemon.opencode_server_text = lambda *_args, **_kwargs: '[{"id":"wrk_one"},{"id":"wrk_two"}]'
-            with self.assertRaisesRegex(daemon.SessionError, "exactly one workspace"):
-                daemon.opencode_legacy({"auth": "session"})
-        finally:
-            daemon.opencode_server_text = old
-
-    def test_codex_web_api_parses_only_known_quota_fields_and_rejects_email_mismatch(self):
-        old = daemon.request_json
-        usage = {"plan_type": "pro", "rate_limit": {
-            "primary_window": {"used_percent": 20, "limit_window_seconds": 18000, "reset_at": 1800000000},
-            "secondary_window": {"used_percent": 30, "limit_window_seconds": 604800, "reset_at": 1801000000}},
-            "additional_rate_limits": [{"limit_name": "Codex Spark", "rate_limit": {
-                "primary_window": {"used_percent": 5, "limit_window_seconds": 18000, "reset_at": 1800000000}}}],
-            "credits": {"has_credits": True, "unlimited": False, "balance": 12.5},
-            "unknown_private_field": "never persisted"}
-        try:
-            daemon.request_json = lambda url, *_args, **_kwargs: ({"user": {"email": "owner@example.com"},
-                                                                   "accessToken": "access-secret"}
-                                                                  if url.endswith("/api/auth/session") else usage)
-            result = daemon.codex({"session": "secret"}, "owner@example.com")
-            self.assertEqual(result["extraWindows"][0]["label"], "Codex Spark")
-            self.assertEqual(result["credits"], 12.5)
-            self.assertEqual(result["emailHash"], daemon.email_fingerprint("owner@example.com"))
-            self.assertNotIn("owner@example.com", json.dumps(result))
-            self.assertNotIn("unknown_private_field", json.dumps(result))
+            history = requests.call_args_list[-1]
+            self.assertEqual(history.args[1], "test-bearer")
+            self.assertEqual(history.kwargs["headers"]["User-Agent"], "Solver browser")
+            self.assertEqual(history.kwargs["headers"]["Cookie"], "cf_clearance=test")
+            requests.reset_mock()
             with self.assertRaisesRegex(daemon.SessionError, "does not match"):
-                daemon.codex({"session": "secret"}, "other@example.com")
-        finally:
-            daemon.request_json = old
+                daemon.codex({"session": "cookie"}, "other@example.com", solver_url)
+            self.assertEqual(requests.call_count, 1)
+            api_blocked = True
+            with self.assertRaisesRegex(daemon.SessionError, "after FlareSolverr"):
+                daemon.codex({"session": "cookie"}, flaresolverr_url=solver_url)
+        with patch.object(daemon, "request_json", side_effect=daemon.SessionError("denied", status=403, code="access-denied")), \
+                patch.object(daemon, "flaresolverr_json") as solver:
+            with self.assertRaises(daemon.SessionError):
+                daemon.codex({"session": "cookie"}, flaresolverr_url=solver_url)
+            solver.assert_not_called()
 
-    def test_codex_usage_401_fetches_session_bearer_then_retries(self):
-        old = daemon.request_json
-        calls = []
-        usage = {"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 300, "reset_at": 1800000000}}}
-        def fake(url, auth, **kwargs):
-            calls.append((url, auth, kwargs))
-            if url.endswith("wham/usage") and auth == {"__Secure-next-auth.session-token": "cookie"}:
-                raise daemon.SessionError("browser session expired or rejected", status=401)
-            if url.endswith("/api/auth/session"):
-                return {"user": {"email": "owner@example.com"}, "accessToken": "bearer-secret"}
-            if url.endswith("wham/usage") and auth == "bearer-secret":
-                return usage
-            if "profiles/me" in url or "credit-usage-events" in url:
-                return {}
-            raise AssertionError("unexpected Codex request")
-        try:
-            daemon.request_json = fake
-            result = daemon.codex({"__Secure-next-auth.session-token": "cookie"}, "owner@example.com")
-            self.assertEqual([url.rsplit("/", 1)[-1] for url, _, _ in calls], ["usage", "session", "usage", "me", "credit-usage-events"])
-            self.assertEqual(calls[-1][2]["headers"]["Cookie"], "__Secure-next-auth.session-token=cookie")
-            self.assertEqual(result["emailHash"], daemon.email_fingerprint("owner@example.com"))
-            self.assertNotIn("bearer-secret", json.dumps(result))
-        finally:
-            daemon.request_json = old
+    def test_opencode_requests_only_console_usage(self):
+        urls = []
+        def request(url, *_args, **_kwargs):
+            urls.append(url)
+            if url.endswith("/orgs"):
+                return [{"id": "org_private"}]
+            raise daemon.SessionError("optional unavailable")
+        with patch.object(daemon, "request_json", side_effect=request):
+            result = daemon.opencode({"__Host-console_session": "secret"})
+        self.assertEqual([url.rsplit("/api/", 1)[-1] for url in urls], ["orgs", "usage/summary"])
+        self.assertEqual(result["consoleUsageError"], "Usage history unavailable")
+        self.assertNotIn("org_private", json.dumps(result))
+        self.assertNotIn("secret", json.dumps(result))
 
     def test_codex_authjs_cookie_variant_is_preserved_for_session_api(self):
         self.assertEqual(daemon.codex_cookie_header({"__Secure-authjs.session-token": "authjs-token",
                                                       "_account": "account-id", "oai-did": "device-id"}),
                          {"__Secure-authjs.session-token": "authjs-token", "_account": "account-id",
                           "oai-did": "device-id"})
-
-    def test_codex_malformed_extra_windows_are_ignored_without_crash(self):
-        old = daemon.request_json
-        usage = {"rate_limit": {"primary_window": {"used_percent": 2, "limit_window_seconds": 60}},
-                 "additional_rate_limits": [{"rate_limit": []}, None, {"limit_name": "ok", "rate_limit": {
-                     "primary_window": {"used_percent": True, "limit_window_seconds": 1}}}]}
-        try:
-            daemon.request_json = lambda *_args, **_kwargs: usage
-            result = daemon.codex({})
-            self.assertEqual(result["extraWindows"], [])
-        finally:
-            daemon.request_json = old
 
     def test_multiple_profiles_require_explicit_selection(self):
         old = daemon.matching_sessions

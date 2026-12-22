@@ -29,9 +29,9 @@ const helperSrc = src.slice(src.indexOf("function formatResetsIn"), src.indexOf(
 const helpers = new Function(
   "_",
   "validBrowserSessionError",
-  `${helperSrc}; return { formatResetsIn, formatUpdated, isExceedingPace, formatPace, formatCodexPace, formatCodexDetails, barColor, fillWidth, activeProviderIndex, validBrowserSummary, validActivityHistory, validCreditHistory, historyDayDetail, browserHelperNotice };`,
+  `const RETRY_BASE_S = 15; const CLOCK_SKEW_MS = 300000; ${helperSrc}; return { formatResetsIn, formatUpdated, isExceedingPace, formatPace, formatCodexPace, formatCodexDetails, barColor, fillWidth, activeProviderIndex, retryDelay, formatSpend, validBrowserSummary, validActivityHistory, validCreditHistory, historyDayDetail, browserHelperNotice };`,
 )(gettext, validBrowserSessionError);
-const { formatResetsIn, formatUpdated, isExceedingPace, formatPace, formatCodexPace, formatCodexDetails, barColor, fillWidth, activeProviderIndex, validBrowserSummary, validActivityHistory, validCreditHistory, historyDayDetail, browserHelperNotice } = helpers;
+const { formatResetsIn, formatUpdated, isExceedingPace, formatPace, formatCodexPace, formatCodexDetails, barColor, fillWidth, activeProviderIndex, retryDelay, formatSpend, validBrowserSummary, validActivityHistory, validCreditHistory, historyDayDetail, browserHelperNotice } = helpers;
 
 let failed = 0;
 let passed = 0;
@@ -67,6 +67,8 @@ check("minutes", formatUpdated("2026-10-08T11:55:00Z", NOW), "Updated 5m ago");
 check("hours", formatUpdated("2026-10-08T10:00:00Z", NOW), "Updated 2h ago");
 check("days", formatUpdated("2026-10-06T12:00:00Z", NOW), "Updated 2d ago");
 check("missing", formatUpdated(null, NOW), "");
+check("server clock slightly ahead", formatUpdated("2026-10-08T12:02:00Z", NOW), "Updated just now");
+check("far future", formatUpdated("2026-10-08T13:00:00Z", NOW), "Updating...");
 
 console.log("pace warnings only appear when a window is over-consumed");
 const win = (used, pace) => ({ usedPercent: used, pace });
@@ -182,9 +184,23 @@ const providers = [
   { id: "opencodego", kind: "windows" },
   { id: "deepseek", kind: "balance" },
 ];
-check("skip first errored provider on initial selection", activeProviderIndex(providers, 0), 1);
-check("keep selected healthy provider", activeProviderIndex(providers, 2), 2);
-check("all errors stay visible", activeProviderIndex([{ kind: "error" }], 0), 0);
+check("skip first errored provider on initial selection", activeProviderIndex(providers, undefined), 1);
+check("keep selected healthy provider", activeProviderIndex([...providers].reverse(), providers[2]), 0);
+check("all errors stay visible", activeProviderIndex([{ kind: "error" }], undefined), 0);
+check("same provider, matching account", activeProviderIndex([
+  { id: "codex", account: "a", kind: "windows" }, { id: "codex", account: "b", kind: "windows" },
+], { id: "codex", account: "b" }), 1);
+check("removed provider falls back", activeProviderIndex(providers, { id: "gone" }), 1);
+check("no providers", activeProviderIndex([], undefined), 0);
+
+console.log("transient failures retry with growing delays until the regular refresh is sooner");
+check("delays", [0, 1, 2, 6].map((n) => retryDelay(n, 900)), [15, 30, 60, 0]);
+
+console.log("provider spend");
+const money = (value, currency) => `${value} ${currency}`;
+check("budget", formatSpend({ label: "Monthly", used: 5, limit: 50, currency: "USD" }, money), ["Monthly: 5 USD of 50 USD"]);
+check("balance", formatSpend({ label: "Zen balance", used: 7, limit: null, balance: null, currency: "USD" }, money), ["Zen balance: 7 USD"]);
+check("nothing to show", formatSpend(null, money), []);
 
 console.log("browser data is fresh, successful, and tied to the selected profile");
 const browserCache = { source: "firefox:profile", provider: "deepseek", updatedAt: "2026-10-08T11:59:00Z",
@@ -238,7 +254,7 @@ check("hourly details omit ISO date and seconds", /2026|T15|:00Z/.test(hourlyDet
 check("hourly details retain a clock time and cost", /\d{2}:\d{2}/.test(hourlyDetail) && hourlyDetail.endsWith("$0.08"), true);
 
 const chartBody = src.slice(src.indexOf("  _addChartToMenu(menu, days, field, format, labelField = \"date\") {") +
-  "  _addChartToMenu(menu, days, field, format, labelField = \"date\") {".length, src.indexOf("  _buildBrowserWindows(")).trim().replace(/\}$/, "");
+  "  _addChartToMenu(menu, days, field, format, labelField = \"date\") {".length, src.indexOf("  /**\n   * @param {string} title\n   * @param {string} detail")).trim().replace(/\}$/, "");
 class ChartActor {
   constructor(props) { Object.assign(this, props); this.children = []; this.layout_manager = {}; this.clutter_text = {}; this.handlers = {}; }
   add_child(actor) { this.children.push(actor); }
@@ -259,8 +275,8 @@ check("hover reveals model name and reported cost", String(modelDetail.children[
 modelChart.children[0].handlers["key-focus-in"]();
 check("keyboard focus also reveals model details", String(modelDetail.children[0].text), "model-a · $1.00");
 const opencodeRenderSource = src.slice(src.indexOf('    if (provider.id === "opencodego" && browserSummary'),
-  src.indexOf("    // Bars are sized in pixels against the track"));
-check("OpenCode helper does not repeat quota windows", opencodeRenderSource.includes("_buildBrowserWindows"), false);
+  src.indexOf("    this._sizePopup();\n  }\n"));
+check("OpenCode helper does not repeat server data", /windows|balanceUSD/i.test(opencodeRenderSource), false);
 
 const codexHistoryBody = src.slice(src.indexOf("  _addCodexHistory(data) {") + "  _addCodexHistory(data) {".length,
   src.indexOf("  _addChartToMenu(")).trim().replace(/\}$/, "");
@@ -290,9 +306,10 @@ check("history heading and totals share the chart inset", historyActors.filter((
   String(actor.text) === "Token activity" || String(actor.text) === "Last 30 days: 12")
   .every((actor) => actor.style_class.includes("codexbar-history-inset")), true);
 
-const browserRender = new Function("provider", "_", "dimLabel", "validBrowserSummary", "browserHelperNotice", "browserSessionMessage", "BAR_WIDTH_PX", src.slice(
+const browserRender = new Function("provider", "_", "dimLabel", "validBrowserSummary", "browserHelperNotice", "browserSessionMessage", "BAR_WIDTH_PX",
+  "GLib", "validActivityHistory", "validCreditHistory", "formatTokens", "nonzeroDetails", src.slice(
   src.lastIndexOf('    const profile = this._settings.get_string("browser-profile");'),
-  src.indexOf("    // Bars are sized in pixels against the track"),
+  src.indexOf("    this._sizePopup();\n  }\n"),
 ));
 for (const id of ["deepseek", "codex", "opencodego"]) {
   const labels = [];
@@ -301,8 +318,9 @@ for (const id of ["deepseek", "codex", "opencodego"]) {
     _browserSummaries: { [id]: { provider: id, status: "error", error: "Session expired", source: "firefox:profile", updatedAt: new Date().toISOString() } },
     _contentBox: { add_child: (label) => labels.push(label.text) },
     _buildBrowserSummary: () => { throw new Error("Error cache rendered as usage"); },
-    _buildBrowserWindows: () => { throw new Error("Error cache rendered as windows"); },
-  }, { id }, gettext, (params) => ({ ...params, clutter_text: {} }), validBrowserSummary, browserHelperNotice, browserSessionMessage, 296);
+    _addCodexHistory: (history) => check("error cache adds no history", history, {}),
+  }, { id }, gettext, (params) => ({ ...params, clutter_text: {} }), validBrowserSummary, browserHelperNotice, browserSessionMessage, 296,
+    GLib, validActivityHistory, validCreditHistory, String, nonzeroDetails);
   check(`${id} helper errors show only the error`, labels, ["Browser helper: Session expired"]);
   labels.length = 0;
   browserRender.call({
@@ -310,9 +328,39 @@ for (const id of ["deepseek", "codex", "opencodego"]) {
     _browserSummaries: { [id]: { ...sessionError, provider: id, updatedAt: new Date().toISOString() } },
     _contentBox: { add_child: (label) => { labels.push(label.text); check(`${id} session recovery text wraps`, label.clutter_text.line_wrap, true); } },
     _buildBrowserSummary: () => { throw new Error("Invalid session rendered as usage"); },
-    _buildBrowserWindows: () => { throw new Error("Invalid session rendered as windows"); },
-  }, { id }, gettext, (params) => ({ ...params, clutter_text: {} }), validBrowserSummary, browserHelperNotice, browserSessionMessage, 296);
+    _addCodexHistory: (history) => check("invalid session adds no history", history, {}),
+  }, { id }, gettext, (params) => ({ ...params, clutter_text: {} }), validBrowserSummary, browserHelperNotice, browserSessionMessage, 296,
+    GLib, validActivityHistory, validCreditHistory, String, nonzeroDetails);
   check(`${id} invalid session appears in popup with recovery`, String(labels[0]).includes("Sign in again"), true);
+}
+
+console.log("server history wins over the browser helper");
+{
+  const updatedAt = new Date().toISOString();
+  const render = (provider, summary) => {
+    const seen = { labels: [], history: null, summaries: 0 };
+    browserRender.call({
+      _settings: { get_string: () => "firefox:profile", get_boolean: () => Boolean(summary) },
+      _browserSummaries: summary ? { [provider.id]: { provider: provider.id, source: "firefox:profile", updatedAt, ...summary } } : {},
+      _contentBox: { add_child: (label) => seen.labels.push(String(label?.text)) },
+      _buildBrowserSummary: () => { seen.summaries++; return null; },
+      _addHistorySubmenu: () => {},
+      _addCodexHistory: (history) => { seen.history = history; },
+    }, provider, gettext, (params) => ({ ...params, clutter_text: {} }), validBrowserSummary, browserHelperNotice, browserSessionMessage, 296,
+    GLib, validActivityHistory, validCreditHistory, String, nonzeroDetails);
+    return seen;
+  };
+  const serverCredits = { ...creditHistory, periodCredits: 7 };
+  const web = { activityHistory, creditHistory, creditHistoryError: "Credit history unavailable",
+    emailHash: GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, "a@example.com", -1) };
+  const both = render({ id: "codex", account: "A@example.com", creditHistory: serverCredits }, web).history;
+  check("credits from the server, tokens from the browser", [both.creditHistory.periodCredits, both.creditHistoryError, both.activityHistory.periodTokens], [7, null, 12]);
+  check("another account keeps only server data", Object.keys(render({ id: "codex", account: "b@example.com", creditHistory: serverCredits }, web).history),
+    ["creditHistory", "creditHistoryError"]);
+  check("server history needs no browser helper", render({ id: "codex", account: "", creditHistory: serverCredits }, null).labels,
+    ["Web credits: 7.00 in last 30 days"]);
+  check("DeepSeek history falls back to the browser", render({ id: "deepseek", details: [] }, {}).summaries, 1);
+  check("DeepSeek history from the server replaces it", render({ id: "deepseek", details: [{ chart: {} }] }, {}).summaries, 0);
 }
 
 console.log("browser cache refresh retains valid data and rejects late callbacks");
@@ -376,8 +424,56 @@ check("closing the menu does not rebuild it", menuOpenCalls, []);
 menuStateHandler(null, true);
 check("opening the menu reloads caches and renders immediately", menuOpenCalls, ["load", "render"]);
 
+console.log("a refresh applies only while it is current");
+{
+  const calls = [];
+  const deferred = (kind) => () => new Promise((resolve, reject) => calls.push({ kind, resolve, reject }));
+  const methods = new Function("Gio", "GLib", "fetchUsage", "fetchCost", "parseUsagePayload", "parseCostPayload", "activeProviderIndex", "retryDelay",
+    `return ({${src.slice(src.indexOf("  _clearRetry() {"), src.indexOf("  _loadBrowserSummary() {"))},
+      ${src.slice(src.indexOf("  /** Drop everything from the previous server"), src.indexOf("  /**\n   * Re-render once a minute"))}})`
+      .replaceAll(/\n  }\n(?=\n+  (?:_|async _|\/\*\*))/g, "\n  },\n").replace(/\},\s*,/g, "},"),
+  )({ Cancellable: class { cancel() { this.cancelled = true; } } },
+    { PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false, timeout_add_seconds: (_p, delay) => { calls.push({ kind: "retry", delay }); return 1; }, Source: { remove() {} } },
+    deferred("usage"), deferred("cost"), (rows) => ({ providers: rows }), (rows) => rows, activeProviderIndex, retryDelay);
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+  const make = () => Object.assign(Object.create(methods), {
+    _indicator: {}, _providers: [], _cost: [], _retries: 0, _activeIndex: 0, draws: 0,
+    _settings: { get_string: () => "", get_int: () => 15 },
+    _loadBrowserSummary() {}, _updateUI() { this.draws++; this.loading = Boolean(this._cancellable); },
+  });
+
+  const ext = make();
+  ext._refresh();
+  const [oldUsage, oldCost] = calls.splice(0);
+  ext._reconnect();
+  const [usageCall, costCall] = calls.splice(0);
+  oldUsage.resolve([{ id: "old", kind: "windows" }]);
+  oldCost.resolve(["old"]);
+  await settle();
+  check("a replaced run cannot apply its result", [ext._providers, ext._cost, Boolean(ext._cancellable)], [[], [], true]);
+  usageCall.resolve([{ id: "new", kind: "windows" }]);
+  await settle();
+  check("usage shows before cost arrives", [ext._providers[0].id, Boolean(ext._cancellable)], ["new", true]);
+  costCall.reject(Object.assign(new Error("busy"), { retryable: true }));
+  await settle();
+  check("a cost failure keeps usage and schedules a retry", [ext._error, ext._cancellable, calls.splice(0)], [null, null, [{ kind: "retry", delay: 15 }]]);
+
+  ext._refresh();
+  const [failing, cost] = calls.splice(0);
+  failing.reject(new Error("bad token"));
+  cost.resolve([]);
+  await settle();
+  check("a permanent failure keeps old data and does not retry", [ext._providers[0].id, ext._stale, ext._error, calls.length], ["new", true, "bad token", 0]);
+
+  const empty = make();
+  empty._refresh();
+  calls.splice(0).forEach((call) => call.resolve([]));
+  await settle();
+  check("no providers does not stay on the loading message", empty.loading, false);
+}
+
 console.log("chart details reserve two non-wrapping lines");
-const chartMethod = src.slice(src.indexOf("  _addChartToMenu("), src.indexOf("  _buildBrowserWindows("));
+const chartMethod = src.slice(src.indexOf("  _addChartToMenu("), src.indexOf("  /**\n   * @param {string} title\n   * @param {string} detail"));
 const addChart = new Function("St", "Clutter", "Pango", "dimLabel", "_", "BAR_WIDTH_PX", "historyDayDetail", "formatTokens",
   `return ({${chartMethod}})._addChartToMenu;`)(
   { BoxLayout: ChartActor, Button: ChartActor, Widget: ChartActor }, { ActorAlign: { END: 1, FILL: 2 }, Orientation: { VERTICAL: "vertical", HORIZONTAL: "horizontal" } },

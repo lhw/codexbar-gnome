@@ -87,7 +87,7 @@ jobs:
       - name: Install GNOME build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gjs gnome-shell libglib2.0-bin
+          sudo apt-get install -y --no-install-recommends gjs gnome-shell gir1.2-soup-3.0 libglib2.0-bin
 
       - name: Build
         env:

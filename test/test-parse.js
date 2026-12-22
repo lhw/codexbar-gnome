@@ -65,7 +65,7 @@ check(
   ],
 );
 
-console.log("opencodego: pace summaries come from the CLI");
+console.log("opencodego: pace summaries come from the server");
 check(
   "pace summaries",
   ocg.windows.map((w) => w.pace?.summary),
@@ -137,6 +137,25 @@ check("z.ai quota detail row", zai.details[0].rows[0], {
   label: "Credit quota", value: "100% used", secondaryValue: "10000 limit · 0 remaining",
 });
 check("z.ai chart points", zai.details[1].chart.points, [{ label: "2026-11-07 00:00", value: 6582896 }]);
+
+console.log("usage-serve.json: named limits, spend, balances and history from the server");
+const NOW = new Date("2026-12-22T22:00:00Z");
+const [claude, codexServe, zen, mistral] = parseUsagePayload(loadFixture("usage-serve.json"), NOW).providers;
+check("named limits, without unknown readings", claude.extraWindows.map((w) => [w.label, w.usedPercent]), [["Large model only", 92]]);
+check("budget", claude.spend, { label: "Monthly", used: 12.5, limit: 50, balance: null, currency: "USD" });
+check("prepaid balance has no limit", [zen.spend.label, zen.spend.used, zen.spend.limit], ["Zen balance", 7.25, null]);
+check("history is sorted and sums every token kind", [mistral.spendHistory.daily.length, mistral.spendHistory.daily[1]],
+  [7, { date: "2026-12-17", cost: 0.5, tokens: 1110 }]);
+check("history currency", mistral.spendHistory.currency, "EUR");
+const credits = codexServe.creditHistory;
+check("credits fill 30 days", [credits.daily.length, credits.daily[0].date, credits.daily.at(-1)],
+  [30, "2026-11-23", { date: "2026-12-22", credits: 2 }]);
+check("credits skip events outside the period", [credits.todayCredits, credits.periodCredits, credits.events.map((e) => e.service)],
+  [2, 3.5, ["Cloud", "CLI"]]);
+check("no credit events, no history", claude.creditHistory, null);
+const only = (usage) => parseUsagePayload([{ provider: "x", usage }]).providers[0].kind;
+check("a null percentage is unknown, not 0%", only({ primary: { usedPercent: null, windowMinutes: 300 } }), "error");
+check("details alone are worth a tab", only({ details: [{ title: "T", rows: [{ label: "a", value: "b" }] }] }), "balance");
 
 console.log("errors surface as a tab, not a crash");
 const withError = parseUsagePayload([

@@ -1,116 +1,108 @@
+#!/bin/bash
 # UI smoke test.
 #
-# Loads the extension into a headless GNOME Shell, waits for it to poll the
-# CLI, then has a test-only companion extension print the popup menu's label
-# tree to the shell log. That catches layout and null-property errors that unit
-# tests cannot, and lets us assert on the exact strings the user sees.
+# Loads the extension into a headless GNOME Shell against a fixture server, has
+# a test-only companion extension print the popup menu's label tree to the shell
+# log, then opens Preferences. That catches layout and null-property errors that
+# unit tests cannot, and lets us check the exact strings the user sees.
+#
+# Everything runs in private XDG directories, so the user's installed extension,
+# dconf settings and session are never touched.
 #
 # Usage: ./ui-test.sh [timeout-seconds]
 
 set -u
 cd "$(dirname "$0")"
 
-SECS="${1:-60}"
+SECS="${1:-75}"
 UUID="$(python3 -c "import json;print(json.load(open('metadata.json'))['uuid'])")"
 DUMPER_UUID="codexbar-dumper@test"
 
-EXT_ROOT="$HOME/.local/share/gnome-shell/extensions"
-
-install_ext() {
-  local src="$1" uuid="$2"
-  rm -rf "$EXT_ROOT/$uuid"
-  mkdir -p "$EXT_ROOT/$uuid"
-  tar -C "$src" --exclude=.git --exclude='*.zip' --exclude=test -cf - . | tar -C "$EXT_ROOT/$uuid" -xf -
-  if [ -d "$src/schemas" ]; then
-    glib-compile-schemas "$EXT_ROOT/$uuid/schemas/" 2>/dev/null || true
-  fi
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/codexbar-ui.XXXXXX")"
+SHELL_LOG="$SCRATCH/shell.log"
+BUS_LOG="$SCRATCH/bus.log"
+SERVER_PID=""
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
+  rm -rf -- "$SCRATCH"
 }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-install_ext . "$UUID"
-install_ext test/dumper "$DUMPER_UUID"
+mkdir -p "$SCRATCH"/{config,data,cache,state}
+mkdir -m 700 "$SCRATCH/run"
+export XDG_CONFIG_HOME="$SCRATCH/config" XDG_DATA_HOME="$SCRATCH/data" XDG_CACHE_HOME="$SCRATCH/cache"
+export XDG_STATE_HOME="$SCRATCH/state" XDG_RUNTIME_DIR="$SCRATCH/run"
+unset WAYLAND_DISPLAY DISPLAY
 
-# Enable the dumper first so its timer is already running when the target
-# finishes its first poll.
-ENABLE_DUMPER="gdbus call --session --dest org.gnome.Shell.Extensions --object-path /org/gnome/Shell/Extensions --method org.gnome.Shell.Extensions.EnableExtension '$DUMPER_UUID' >/dev/null 2>&1"
-ENABLE_TARGET="gdbus call --session --dest org.gnome.Shell.Extensions --object-path /org/gnome/Shell/Extensions --method org.gnome.Shell.Extensions.EnableExtension '$UUID' >/dev/null 2>&1"
-GET_ERRORS="gdbus call --session --dest org.gnome.Shell.Extensions --object-path /org/gnome/Shell/Extensions --method org.gnome.Shell.Extensions.GetExtensionErrors '$UUID' 2>&1"
+EXT_ROOT="$XDG_DATA_HOME/gnome-shell/extensions"
+mkdir -p "$EXT_ROOT/$UUID"
+tar --exclude=.git --exclude=.venv --exclude='*.zip' --exclude=./test -cf - . | tar -C "$EXT_ROOT/$UUID" -xf -
+cp -r test/dumper "$EXT_ROOT/$DUMPER_UUID"
+glib-compile-schemas "$EXT_ROOT/$UUID/schemas/"
 
-echo "Running $UUID in a headless shell (timeout ${SECS}s)..."
-
-export CODEXBAR_DUMP_TARGET="$UUID"
+python3 test/fixture-server.py > "$SCRATCH/url" &
+SERVER_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$SCRATCH/url" ] && break; sleep 0.3; done
+export CODEXBAR_TEST_SERVER="$(cat "$SCRATCH/url")"
+export CODEXBAR_DUMP_TARGET="$UUID" SHELL_LOG UUID DUMPER_UUID
 export GSETTINGS_SCHEMA_DIR="$EXT_ROOT/$UUID/schemas"
 
-# The test enables a throwaway companion extension over D-Bus and sets the
-# primary-provider knob. Both write to the real dconf database: dbus-run-session
-# gives a new bus but not a new dconf, and GSETTINGS_BACKEND=keyfile is not
-# honoured by this GLib build. Snapshot both and restore them afterwards so a
-# test run cannot leave anything behind.
-SAVED_EXTENSIONS="$(gsettings get org.gnome.shell enabled-extensions)"
-
-restore_state() {
-  gsettings set org.gnome.shell enabled-extensions "$SAVED_EXTENSIONS" 2>/dev/null || true
-}
-trap restore_state EXIT INT TERM
-
-timeout "$SECS" dbus-run-session -- bash -c "
-  gnome-shell --headless --wayland >"${TMPDIR:-/tmp}/codexbar-ui-shell.log" 2>&1 &
-  SHELL_PID=\$!
+echo "Running $UUID in a headless shell (timeout ${SECS}s)..."
+timeout "$SECS" dbus-run-session -- bash -c '
+  ext() {
+    gdbus call --session --dest org.gnome.Shell.Extensions --object-path /org/gnome/Shell/Extensions \
+      --method "org.gnome.Shell.Extensions.$1" "${@:2}"
+  }
+  gsettings set org.gnome.shell.extensions.codexbar server-url "$CODEXBAR_TEST_SERVER"
+  # The bus starts the extensions service, which needs the private display.
+  dbus-update-activation-environment WAYLAND_DISPLAY=codexbar-ui GDK_BACKEND=wayland
+  gnome-shell --headless --wayland --wayland-display codexbar-ui --virtual-monitor 1280x1024 >"$SHELL_LOG" 2>&1 &
+  SHELL_PID=$!
   sleep 9
-  $ENABLE_DUMPER
-  $ENABLE_TARGET
-  sleep 22
-  $GET_ERRORS
-  # Must be a graceful TERM, and must happen well inside the timeout below. A
-  # shell killed by SIGKILL writes \$XDG_RUNTIME_DIR/gnome-shell-disable-extensions,
-  # which makes Ubuntu's org.gnome.Shell-disable-extensions.service turn off
-  # every user extension at the next login.
-  kill -TERM \$SHELL_PID 2>/dev/null
-  wait \$SHELL_PID 2>/dev/null
-" 2>&1 | grep -E "^\(" > "${TMPDIR:-/tmp}/codexbar-ui-errors.txt"
-
-# Belt and braces: if the run was cut short by the timeout above, clear the flag
-# GNOME Shell leaves behind so the user's next login is not affected.
-DISABLE_FLAG="$XDG_RUNTIME_DIR/gnome-shell-disable-extensions"
-if [ -e "$DISABLE_FLAG" ]; then
-  echo "WARNING: cleared $DISABLE_FLAG left by an unclean shutdown" >&2
-  rm -f "$DISABLE_FLAG"
-  gsettings set org.gnome.shell disable-user-extensions false
-fi
+  # The dumper first, so its timer is running when the target finishes loading.
+  ext EnableExtension "$DUMPER_UUID" >/dev/null
+  ext EnableExtension "$UUID" >/dev/null
+  sleep 18
+  ext OpenExtensionPrefs "$UUID" "" "{}" >/dev/null
+  sleep 6
+  echo "ERRORS $(ext GetExtensionErrors "$UUID")"
+  kill -TERM $SHELL_PID 2>/dev/null
+  wait $SHELL_PID 2>/dev/null
+' > "$BUS_LOG" 2>&1
 
 echo "=== menu tree ==="
-sed -n '/CODEXBAR-DUMP-START/,/CODEXBAR-DUMP-END/p' "${TMPDIR:-/tmp}/codexbar-ui-shell.log" 2>/dev/null \
-  | sed 's/^.*CODEXBAR-DUMP-START.*/CODEXBAR-DUMP-START/; s/^.*CODEXBAR-DUMP-END.*/CODEXBAR-DUMP-END/; s/^.*CODEXBAR-DUMP //' \
-  | grep -vE "^$|libmutter|meta_monitor|meta_workspace"
+sed -n '/CODEXBAR-DUMP-START/,/CODEXBAR-DUMP-END/s/^.*CODEXBAR-DUMP //p' "$SHELL_LOG"
 
-if grep -q "CODEXBAR-DUMP-START" "${TMPDIR:-/tmp}/codexbar-ui-shell.log" 2>/dev/null; then
-  echo "dump captured"
-else
-  echo "NO DUMP CAPTURED"
-  grep -iE "$UUID|CODEXBAR|CRITICAL|WARNING.*[Ee]xtension" "${TMPDIR:-/tmp}/codexbar-ui-shell.log" 2>/dev/null | head -20
-fi
+FAILED=0
+require() {
+  if ! grep -qF -- "$1" "$SHELL_LOG"; then
+    echo "MISSING: $1" >&2
+    FAILED=1
+  fi
+}
+require "CODEXBAR-DUMP-END"
+require "PROVIDER-ERROR-CHECKS-PASSED"
+require "ABOUT-CHECKS-PASSED"
+# One string per kind of server data, so a parser or renderer regression shows.
+for text in "Large model only" "Monthly: " "Local cost estimate" "Local cost history" "Zen balance: " \
+  "Provider spend history" "Codex web history" "No session found"; do
+  require "$text"
+done
 
 echo "=== extension errors ==="
-# dbus-run-session only relays its own diagnostics, so a JS error inside the shell
-# process appears in the shell log and nowhere else. Scan both, or a thrown
-# exception reads as a clean run.
-ERRORS="$(cat "${TMPDIR:-/tmp}/codexbar-ui-errors.txt" "${TMPDIR:-/tmp}/codexbar-ui-shell.log" 2>/dev/null \
-  | grep -E "JS ERROR|Extension ($UUID|$DUMPER_UUID):|\\[CodexBar\\]" \
-  | grep -viE "libmutter|meta_monitor|meta_workspace" | head -20)"
-if [ -z "$ERRORS" ] && grep -qF '(@as [],)' "${TMPDIR:-/tmp}/codexbar-ui-errors.txt"; then
-  echo "clean"
-else
+# A JS error in the shell process only appears in the shell log, and one in
+# Preferences only in the bus log. Scan both, or a thrown exception reads as a
+# clean run.
+ERRORS="$(grep -hE "JS ERROR|Extension ($UUID|$DUMPER_UUID):|\[CodexBar\]|THREW" "$SHELL_LOG" "$BUS_LOG" \
+  | grep -vF "org.freedesktop.login1" | head -20)" # absent in containers
+if [ -n "$ERRORS" ] || ! grep -qF 'ERRORS (@as [],)' "$BUS_LOG"; then
   echo "$ERRORS"
+  tail -20 "$BUS_LOG"
+  FAILED=1
+else
+  echo "clean"
 fi
 
-# Shell log lines naming the extension, minus the mutter warnings that every
-# headless run emits regardless of the extension.
-echo "=== extension log lines ==="
-grep -iE "$UUID" "${TMPDIR:-/tmp}/codexbar-ui-shell.log" 2>/dev/null \
-  | grep -viE "libmutter|meta_monitor|meta_workspace" | head -20
-
-rm -rf "$EXT_ROOT/$DUMPER_UUID"
-
-if [ -n "$ERRORS" ] || ! grep -q "ABOUT-CHECKS-PASSED" "${TMPDIR:-/tmp}/codexbar-ui-shell.log"; then
-  echo "UI checks failed" >&2
-  exit 1
-fi
+[ "$FAILED" = 0 ] || { echo "UI checks failed" >&2; exit 1; }
+echo "UI checks passed"

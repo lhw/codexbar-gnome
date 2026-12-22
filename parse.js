@@ -1,10 +1,9 @@
-// Pure parsing of `codexbar usage --format json` into the shape the UI renders.
+// Pure parsing of `GET /usage` from `codexbar serve` into the shape the UI
+// renders. The rows are the same as `codexbar usage --format json`.
 // No gi:// imports, so it unit-tests headless with gjs or node.
 
 /**
- * Provider id (as the CLI spells it in output) to display name.
- * Output ids differ from --provider flag spelling in places, e.g. output
- * "azureopenai" vs flag "azure-openai", so key on the output form.
+ * Provider id (as the server spells it) to display name.
  */
 export const PROVIDER_NAMES = {
   codex: "Codex",
@@ -71,15 +70,15 @@ export const PROVIDER_NAMES = {
   v0: "v0",
 };
 
-/** Positional window keys the CLI emits. Order is display order. */
+/** Positional window keys the server emits. Order is display order. */
 const WINDOW_KEYS = ["primary", "secondary", "tertiary", "quaternary"];
 
 // macOS calls the 5-hour window "Session". Everything else passes through, so
-// "Weekly" and "Monthly" from the CLI read as the macOS app shows them.
+// "Weekly" and "Monthly" from the server read as the macOS app shows them.
 const SESSION_LABELS = new Set(["5-hour", "5 hour", "5h", "session"]);
 
 /**
- * @param {string} raw Label as the CLI sent it.
+ * @param {string} raw Label as the server sent it.
  * @returns {string}
  */
 function displayLabel(raw) {
@@ -92,13 +91,15 @@ function displayLabel(raw) {
  * @returns {number|null} Clamped whole percent, or null if not a number.
  */
 function percent(value) {
+  // Number(null) is 0, which would show an unknown reading as unused.
+  if (value === null || value === undefined) return null;
   const n = Number(value);
   if (!Number.isFinite(n)) return null;
   return Math.min(100, Math.max(0, Math.round(n)));
 }
 
 /**
- * A window is a spend meter only if the CLI says how long it lasts or when it
+ * A window is a spend meter only if the server says how long it lasts or when it
  * resets. Balance windows (DeepSeek, OpenRouter) have neither, and must not be
  * drawn as a 0% bar.
  */
@@ -131,10 +132,117 @@ function parseDetails(details) {
 }
 
 /**
- * @param {object} entry One object from the CLI's top-level array.
+ * @param {object} win Rate window as the server sent it.
+ * @param {object} fields Key, labels and pace for this window.
+ * @returns {object|null} Null when no usage reading is present.
+ */
+function parseWindow(win, fields) {
+  if (!win || typeof win !== "object") return null;
+  const usedPercent = percent(win.usedPercent ?? win.used_percent);
+  if (usedPercent === null) return null;
+
+  const meter = isMeterWindow(win);
+  const windowMinutes =
+    win.windowMinutes ?? win.window_minutes ??
+    (win.windowSeconds ? Math.round(win.windowSeconds / 60) : null);
+  return {
+    ...fields,
+    usedPercent,
+    meter,
+    value: meter ? "" : win.resetDescription || win.reset_description || "",
+    resetsAt: meter ? win.resetsAt || win.resets_at || null : null,
+    windowMinutes: meter ? windowMinutes ?? null : null,
+  };
+}
+
+/** Named limits such as a per-model weekly window. */
+function parseExtraWindows(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 20).flatMap((item) => {
+    // usageKnown: false means the percentage is a placeholder, not a reading.
+    if (!item || typeof item.title !== "string" || item.usageKnown === false) return [];
+    const title = item.title.slice(0, 120);
+    const win = parseWindow(item.window, {
+      key: String(item.id || title), rawLabel: title, label: title, pace: null,
+    });
+    return win?.meter ? [win] : [];
+  });
+}
+
+/** Provider-reported spend, budget or prepaid balance. */
+function parseSpend(cost) {
+  if (!cost || typeof cost !== "object") return null;
+  const amount = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  const spend = {
+    label: typeof cost.period === "string" ? cost.period.slice(0, 80) : "",
+    used: amount(cost.used),
+    limit: amount(cost.limit) > 0 ? cost.limit : null,
+    balance: amount(cost.balance),
+    currency: typeof cost.currencyCode === "string" ? cost.currencyCode : "USD",
+  };
+  return spend.used || spend.limit || spend.balance ? spend : null;
+}
+
+const isDay = (day) => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day);
+const count = (value) => (Number.isFinite(value) && value > 0 ? value : 0);
+
+/** Daily history Mistral reports itself; /cost does not cover it. */
+function parseSpendHistory(usage) {
+  const daily = (Array.isArray(usage?.daily) ? usage.daily : [])
+    .filter((day) => isDay(day?.day))
+    .map((day) => ({
+      date: day.day,
+      cost: count(day.cost),
+      tokens: count(day.inputTokens) + count(day.outputTokens) + count(day.cachedTokens),
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(-31);
+  return daily.length ? { currency: usage.currency || "USD", daily } : null;
+}
+
+/**
+ * Codex credit history from the server's dashboard data, in the shape the
+ * browser helper also produces so both render the same way.
+ * @param {object} dashboard
+ * @param {Date} now
+ */
+function parseCreditHistory(dashboard, now) {
+  const start = new Date(now.getTime() - 29 * 86400_000).toISOString().slice(0, 10);
+  const today = now.toISOString().slice(0, 10);
+  const events = (Array.isArray(dashboard?.creditEvents) ? dashboard.creditEvents : [])
+    .filter((event) => typeof event?.date === "string" && count(event.creditsUsed))
+    .map((event) => ({
+      stamp: event.date,
+      date: event.date.slice(0, 10),
+      service: String(event.service || "Codex").slice(0, 100),
+      credits: event.creditsUsed,
+    }))
+    .filter((event) => isDay(event.date) && event.date >= start && event.date <= today)
+    .sort((a, b) => b.stamp.localeCompare(a.stamp));
+  if (!events.length) return null;
+
+  const totals = new Map();
+  for (const { date, credits } of events) totals.set(date, (totals.get(date) || 0) + credits);
+  const daily = Array.from({ length: 30 }, (_unused, i) => {
+    const date = new Date(Date.parse(start) + i * 86400_000).toISOString().slice(0, 10);
+    return { date, credits: totals.get(date) || 0 };
+  });
+  return {
+    periodLabel: "Last 30 days",
+    todayCredits: totals.get(today) || 0,
+    periodCredits: events.reduce((sum, event) => sum + event.credits, 0),
+    daily,
+    events: events.slice(0, 10).map(({ date, service, credits }) => ({ date, service, credits })),
+    eventsPartial: events.length > 10,
+  };
+}
+
+/**
+ * @param {object} entry One object from the server's top-level array.
+ * @param {Date} now
  * @returns {object|null} Normalized provider, or null if unusable.
  */
-function parseProvider(entry) {
+function parseProvider(entry, now) {
   if (!entry || typeof entry !== "object" || !entry.provider) return null;
 
   const id = String(entry.provider);
@@ -155,61 +263,47 @@ function parseProvider(entry) {
   }
 
   const rawLabels = entry.rateWindowLabels || usage.rateWindowLabels || {};
-  const windows = [];
+  // Prefer the server's pace over recomputing it; null lets the caller decide.
+  const windows = WINDOW_KEYS.flatMap((key) => parseWindow(usage[key], {
+    key,
+    rawLabel: rawLabels[key] || "",
+    label: displayLabel(rawLabels[key]),
+    pace: entry.pace?.[key] || null,
+  }) || []);
 
-  for (const key of WINDOW_KEYS) {
-    const win = usage[key];
-    if (!win || typeof win !== "object") continue;
-
-    const usedPercent = percent(win.usedPercent ?? win.used_percent);
-    if (usedPercent === null) continue;
-
-    const value = win.resetDescription || win.reset_description || "";
-    const meter = isMeterWindow(win);
-    const windowMinutes =
-      win.windowMinutes ?? win.window_minutes ??
-      (win.windowSeconds ? Math.round(win.windowSeconds / 60) : null);
-
-    windows.push({
-      key,
-      rawLabel: rawLabels[key] || "",
-      label: displayLabel(rawLabels[key]),
-      usedPercent,
-      meter,
-      value: meter ? "" : value,
-      resetsAt: meter ? win.resetsAt || win.resets_at || null : null,
-      windowMinutes: meter ? windowMinutes ?? null : null,
-      // The CLI sends a ready-made summary per window. Prefer it over
-      // recomputing; fall back to null and let the caller decide.
-      pace: entry.pace?.[key] || null,
-    });
-  }
-  return {
+  const provider = {
     ...base,
-    kind: windows.length === 0 ? "error" : windows.some((w) => w.meter) ? "windows" : "balance",
     windows,
+    extraWindows: parseExtraWindows(usage.extraRateWindows),
     creditsRemaining: entry.credits?.remaining ?? null,
     resetCreditsAvailable: entry.resetCredits?.available ?? null,
     plan: usage.identity?.loginMethod || usage.loginMethod || null,
+    spend: parseSpend(usage.providerCost),
     details: parseDetails(usage.details),
+    spendHistory: parseSpendHistory(usage.mistralUsage),
+    creditHistory: parseCreditHistory(entry.openaiDashboard, now),
     updatedAt: usage.updatedAt || null,
-    error: windows.length === 0 ? "No usage windows reported" : null,
+    error: null,
   };
+  if (windows.some((w) => w.meter) || provider.extraWindows.length) provider.kind = "windows";
+  else if (windows.length || provider.spend || provider.details.length || provider.spendHistory ||
+      provider.creditsRemaining > 0) provider.kind = "balance";
+  else {
+    provider.kind = "error";
+    provider.error = "No usage windows reported";
+  }
+  return provider;
 }
 
 /**
- * Parse the full CLI payload into providers ready to render.
+ * Parse the full payload into providers ready to render.
  * Never throws: bad input yields fewer providers, not an exception.
  *
- * @param {unknown} payload Parsed JSON from `codexbar usage --format json`.
+ * @param {unknown} payload Parsed JSON from `GET /usage`.
+ * @param {Date} now
  * @returns {{providers: Array<object>}}
  */
-export function parseUsagePayload(payload) {
+export function parseUsagePayload(payload, now = new Date()) {
   const list = Array.isArray(payload) ? payload : [];
-  const providers = [];
-  for (const entry of list) {
-    const parsed = parseProvider(entry);
-    if (parsed) providers.push(parsed);
-  }
-  return { providers };
+  return { providers: list.map((entry) => parseProvider(entry, now)).filter(Boolean) };
 }

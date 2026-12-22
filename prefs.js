@@ -3,6 +3,8 @@ import Gtk from "gi://Gtk";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import { browserSessionMessage, validBrowserSessionError } from "./browser-status.js";
+import { parseUsagePayload } from "./parse.js";
+import { fetchUsage, parseServerUrl } from "./server.js";
 
 import {
   ExtensionPreferences,
@@ -10,98 +12,16 @@ import {
 } from "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js";
 
 /**
- * Locate the codexbar binary. PATH first, then the usual install locations,
- * since a GUI session's PATH often misses Homebrew.
- * @returns {string|null}
+ * Why the current server settings deserve a warning, if they do.
+ * @param {{local: boolean, secure: boolean}|null} address From parseServerUrl.
+ * @param {boolean} hasToken
+ * @returns {string}
  */
-function findCodexBar() {
-  const fromPath = GLib.find_program_in_path("codexbar");
-  if (fromPath) return fromPath;
-
-  const candidates = [
-    GLib.build_filenamev([GLib.get_home_dir(), ".local", "bin", "codexbar"]),
-    "/home/linuxbrew/.linuxbrew/bin/codexbar",
-    "/usr/local/bin/codexbar",
-    "/usr/bin/codexbar",
-  ];
-  return candidates.find((p) => GLib.file_test(p, GLib.FileTest.EXISTS)) || null;
-}
-
-/**
- * Ask the CLI which providers are enabled, in the background.
- *
- * Uses `config providers`, not `usage`: the latter queries every provider and
- * took about four seconds on this machine, which froze the window before it
- * painted. `config providers` only reads the config file and returns in
- * milliseconds, which is all this list needs.
- *
- * @param {(ids: string[], names: Map<string,string>) => void} onDone
- *   Receives provider ids and their display names, both empty on failure.
- */
-function fetchProvidersAsync(onDone) {
-  const bin = findCodexBar();
-  if (!bin) {
-    onDone([], new Map());
-    return;
-  }
-
-  let proc;
-  try {
-    proc = Gio.Subprocess.new(
-      [bin, "config", "providers", "--format", "json"],
-      Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
-    );
-  } catch (e) {
-    onDone([], new Map());
-    return;
-  }
-
-  // read_bytes_async's count is a per-read size, not a total, so a single call
-  // truncates anything longer than it. `config providers` is around 4.5KB for
-  // the full provider list, so drain the stream until EOF instead.
-  const decoder = new TextDecoder();
-  let text = "";
-  const readMore = () => {
-    proc.get_stdout_pipe().read_bytes_async(
-      64 * 1024,
-      GLib.PRIORITY_DEFAULT,
-      null,
-      (stream, result) => {
-        try {
-          const bytes = stream.read_bytes_finish(result);
-          if (bytes.get_size() === 0) {
-            finish(text);
-            return;
-          }
-          text += decoder.decode(bytes.get_data());
-          readMore();
-        } catch (e) {
-          onDone([], new Map());
-        }
-      },
-    );
-  };
-
-  const finish = (raw) => {
-    const ids = [];
-    const names = new Map();
-    try {
-      const parsed = raw.trim() ? JSON.parse(raw) : [];
-      for (const entry of Array.isArray(parsed) ? parsed : []) {
-        // Disabled providers cannot be tracked, and default-disabled ones are
-        // simply not configured.
-        if (!entry?.provider || entry.enabled !== true) continue;
-        ids.push(String(entry.provider));
-        if (entry.displayName) names.set(ids[ids.length - 1], String(entry.displayName));
-      }
-    } catch (e) {
-      onDone([], new Map());
-      return;
-    }
-    onDone(ids, names);
-  };
-
-  readMore();
+function serverHint(address, hasToken) {
+  if (!address) return _("Enter an http:// or https:// address without a user name or password");
+  if (!address.local && !hasToken) return _("A server on another machine needs its dashboard token");
+  if (!address.local && !address.secure) return _("Plain HTTP sends the token and usage unencrypted; use it only on a network you trust");
+  return "";
 }
 
 function parseBrowserProfiles(raw) {
@@ -218,9 +138,11 @@ export default class CodexBarPreferences extends ExtensionPreferences {
     const settings = this.getSettings();
     let closed = false;
     let sessionStatusTimer = 0;
+    let serverCheck = null;
     window.connect("close-request", () => {
       closed = true;
       if (sessionStatusTimer) GLib.Source.remove(sessionStatusTimer);
+      serverCheck?.cancel();
       return false;
     });
 
@@ -233,7 +155,7 @@ export default class CodexBarPreferences extends ExtensionPreferences {
 
     const interval = new Adw.SpinRow({
       title: _("Refresh interval"),
-      subtitle: _("Minutes between polls of the codexbar CLI"),
+      subtitle: _("Minutes between requests to the CodexBar server"),
       adjustment: new Gtk.Adjustment({
         lower: 1,
         upper: 240,
@@ -486,62 +408,117 @@ export default class CodexBarPreferences extends ExtensionPreferences {
     refreshSessionErrors();
     updateServiceButtons();
 
-    // The panel bar tracks one provider. The list comes from the CLI, which is
-    // slow, so the row starts disabled and fills in when the call returns.
+    // The panel bar tracks one provider. The list comes from the server, so the
+    // row stays disabled until it answers.
     const ids = [];
     const models = new Gtk.StringList();
-    models.append(_("Automatic (first provider with usage)"));
-
     const primary = new Adw.ComboRow({
       title: _("Panel bar tracks"),
-      subtitle: _("Reading providers..."),
       model: models,
       sensitive: false,
-      selected: 0,
     });
-
+    let updatingPrimary = false;
     primary.connect("notify::selected", () => {
-      const index = primary.selected;
+      if (updatingPrimary) return;
       // Index 0 is the automatic option, which stores an empty string.
+      const index = primary.selected;
       settings.set_string("primary-provider", index > 0 ? ids[index - 1] : "");
     });
     usage.add(primary);
 
-    fetchProvidersAsync((providerIds, names) => {
-      if (closed) return;
-      providerIds.forEach((id) => {
-        ids.push(id);
-        models.append(names.get(id) || id);
-      });
+    const showProviders = (providers) => {
+      const current = settings.get_string("primary-provider");
+      const names = new Map([["", _("Automatic (first provider with usage)")]]);
+      // Several accounts share one provider id, so key by id.
+      for (const { id, name } of providers) names.set(id, name);
+      // Keep an unknown stored value visible rather than silently reverting it.
+      if (!names.has(current)) names.set(current, `${current} (${_("not enabled")})`);
+      updatingPrimary = true;
+      models.splice(0, models.get_n_items(), [...names.values()]);
+      ids.splice(0, ids.length, ...[...names.keys()].slice(1));
+      primary.selected = [...names.keys()].indexOf(current);
+      updatingPrimary = false;
+    };
 
-      if (providerIds.length === 0) {
-        primary.subtitle = _("Could not read providers from codexbar");
+    const server = new Adw.PreferencesGroup({
+      title: _("CodexBar server"),
+      description: _("Address of a running codexbar serve"),
+    });
+    const serverUrl = new Adw.EntryRow({
+      title: _("Server URL"), text: settings.get_string("server-url"), show_apply_button: true,
+    });
+    const serverToken = new Adw.PasswordEntryRow({
+      title: _("Dashboard token (optional for this computer)"),
+      text: settings.get_string("server-token"),
+      show_apply_button: true,
+    });
+    const serverStatus = new Adw.ActionRow({ title: _("Connection"), subtitle_lines: 4 });
+    const checkButton = new Gtk.Button({
+      icon_name: "view-refresh-symbolic", tooltip_text: _("Check connection"), valign: Gtk.Align.CENTER,
+    });
+    serverStatus.add_suffix(checkButton);
+    for (const row of [serverUrl, serverToken, serverStatus]) server.add(row);
+
+    const checkServer = async () => {
+      serverCheck?.cancel();
+      const check = new Gio.Cancellable();
+      serverCheck = check;
+      const config = { url: settings.get_string("server-url"), token: settings.get_string("server-token") };
+      const hint = serverHint(parseServerUrl(config.url), Boolean(config.token));
+      const show = (text) => { serverStatus.subtitle = [text, hint].filter(Boolean).join("\n"); };
+      show(_("Connecting..."));
+      primary.sensitive = false;
+      primary.subtitle = _("Reading providers...");
+      let providers = null;
+      let failure = "";
+      try {
+        providers = parseUsagePayload(await fetchUsage(config, check)).providers;
+      } catch (e) {
+        failure = e.message;
+      }
+      if (closed || serverCheck !== check) return;
+      showProviders(providers ?? []);
+      show(providers ? _("Connected · %d providers").format(new Set(providers.map((p) => p.id)).size) : failure);
+      primary.sensitive = Boolean(providers?.length);
+      primary.subtitle = providers
+        ? _("Which provider fills the indicator in the top panel")
+        : _("Could not read providers from the server");
+    };
+
+    serverUrl.connect("apply", () => {
+      const address = parseServerUrl(serverUrl.text);
+      if (!address) {
+        serverStatus.subtitle = serverHint(null, false);
         return;
       }
-
-      const current = settings.get_string("primary-provider");
-      const found = ids.indexOf(current);
-      // Keep an unknown stored value visible rather than silently reverting it.
-      if (found === -1 && current !== "") {
-        ids.push(current);
-        models.append(`${current} (${_("not enabled")})`);
-        primary.selected = ids.length;
-      } else {
-        primary.selected = found + 1;
+      // Never replay a token to a different server. Cleared before the address
+      // changes, because the running extension reacts to each setting.
+      const previous = parseServerUrl(settings.get_string("server-url"));
+      if (previous?.origin !== address.origin && settings.get_string("server-token")) {
+        settings.set_string("server-token", "");
+        serverToken.text = "";
       }
-
-      primary.subtitle = _("Which provider fills the indicator in the top panel");
-      primary.sensitive = true;
+      settings.set_string("server-url", address.base);
+      if (serverUrl.text !== address.base) serverUrl.text = address.base;
+      checkServer();
     });
+    serverToken.connect("apply", () => {
+      settings.set_string("server-token", serverToken.text.trim());
+      checkServer();
+    });
+    checkButton.connect("clicked", checkServer);
+    showProviders([]);
+    checkServer();
 
+    page.add(server);
     page.add(usage);
     page.add(browserGroup);
 
     const about = new Adw.PreferencesGroup({ title: _("About") });
     about.add(
       new Adw.ActionRow({
-        title: _("codexbar CLI"),
-        subtitle: _("Providers and usage come from the codexbar command line tool"),
+        title: _("CodexBar"),
+        subtitle: _("Providers, usage and costs come from codexbar serve"),
       }),
     );
     page.add(about);

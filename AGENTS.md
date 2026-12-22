@@ -6,12 +6,13 @@ the extension and deliberately contains none of this.
 ## What this is
 
 A GNOME Shell 50 and 51 panel extension that shows AI provider usage limits, laid out
-like the macOS CodexBar menu. It shells out to the
-[`codexbar`](https://github.com/steipete/CodexBar) CLI and parses its JSON. It
-does not talk to providers itself and holds no credentials.
+like the macOS CodexBar menu. It reads `/usage` and `/cost` from a
+[`codexbar serve`](https://github.com/steipete/CodexBar) address, the same server
+`codexbar-firefox` uses. It does not talk to providers itself and holds no
+provider credentials, only the optional dashboard token.
 
 Forked from [InledGroup/codexbar-gnome](https://github.com/InledGroup/codexbar-gnome)
-(extension 9841), rewritten around a single CLI call. The fork is far enough from
+(extension 9841), rewritten around a single CodexBar data source. The fork is far enough from
 upstream that merging is not practical; treat it as independent.
 
 ## Layout
@@ -19,11 +20,11 @@ upstream that merging is not practical; treat it as independent.
 | File | Role |
 | --- | --- |
 | `extension.js` | Panel button, widget tree, refresh and disable lifecycle |
-| `cli.js` | Runs the `codexbar` binary over `Gio.Subprocess`, with timeouts |
-| `parse.js` | Pure parsing of `codexbar usage --format json` |
-| `cost.js` | Pure parsing of `codexbar cost --format json`, plus formatting |
+| `server.js` | `codexbar serve` client over libsoup: address parsing, token, deadlines, errors |
+| `parse.js` | Pure parsing of `GET /usage` |
+| `cost.js` | Pure parsing of `GET /cost`, plus formatting |
 | `links.js` | Per-provider dashboard and status URLs, plus the About links |
-| `prefs.js` | Native preferences, explicit profile discovery, shared helper settings, and user-service controls |
+| `prefs.js` | Native preferences, server connection check, explicit profile discovery, shared helper settings, and user-service controls |
 | `stylesheet.css` | Spacing and fill colours only, never backgrounds or fonts |
 | `test/` | Headless suites plus a throwaway dumper extension |
 | `browser-session/daemon.py` | Optional helper: browser readers, provider adapters/registry, sanitized caches, polling |
@@ -41,7 +42,7 @@ that way. `extension.js` cannot be imported outside a shell, so
 
 ```sh
 ./build.sh      # compiles schemas, runs six GJS suites plus browser-session tests, packs the zip
-./ui-test.sh    # headless shell, dumps the rendered menu
+./ui-test.sh    # headless shell against test/fixture-server.py, dumps the menu
 ./install.sh    # build, then install into the user extension dir
 ```
 
@@ -63,14 +64,20 @@ All actions are SHA-pinned and Dependabot keeps the pins current. Run
 `python3 test/test-release.py` after workflow changes.
 
 `build.sh` runs `test-parse`, `test-cost`, `test-display`, `test-links`,
-`test-prefs` and `test-cli` against fixtures in `fixtures/`, plus the
-`browser-session` Python tests through `uv`. `test-cli.js` shells out to the real
-binary; the rest are pure or use temporary browser database fixtures.
+`test-prefs` and `test-server` against fixtures in `fixtures/`, plus the
+`browser-session` Python tests through `uv`. `test-server.js` runs its own
+`Soup.Server`; nothing needs CodexBar installed or a network.
 
 `ui-test.sh` loads the extension into a headless GNOME Shell, has a throwaway
 companion extension dump the rendered menu, and asserts the shell reports no
-errors. It also reports bar geometry and x offsets, which is how layout bugs get
-caught.
+errors. It also opens Preferences, and reports bar geometry and x offsets, which
+is how layout bugs get caught. Add a string to its `require` list when adding a
+new kind of data.
+
+Neither script needs a GNOME desktop: both run in a Fedora container with `gjs`,
+`gnome-shell`, `gnome-extensions-app`, `libsoup3`, `uv` and `python3-dbusmock`.
+GNOME Shell aborts at startup without logind, so mock it on a system bus first:
+`python3 -m dbusmock --system --template logind`.
 
 ## GJS and St traps
 
@@ -97,12 +104,16 @@ These cost real debugging time. All of them bit during development.
   tuple.** `const [ok, bytes] = ...` throws "not iterable" inside the callback,
   which fails silently wherever the callback's result is ignored.
 - **`read_bytes_async`'s count is a per-read size, not a total.** One call
-  truncates at the limit. `codexbar config providers` emits about 8KB, which
-  lands mid-key and yields unparseable JSON. Drain until EOF.
+  truncates at the limit. Drain until EOF.
 - **GJS `TextDecoder` does not implement `{stream: true}`.** Collect bounded
   byte chunks and decode once at EOF, preserving UTF-8 characters across reads.
   Test normal output as well as failure paths; output-cap tests alone can pass
   while a decoder error is silently discarding every successful response.
+- **`Gio.Cancellable.connect(callback)` is not the GObject signal method.** It
+  takes no signal name, fires at once if already cancelled, and `disconnect()`
+  from inside the handler deadlocks.
+- **`Soup.Session.timeout` is an idle timeout,** so a trickling response never
+  trips it. `server.js` enforces its own deadline.
 - **A percentage width on a `St.Widget` with no layout manager resolves to
   nothing.** Every bar fill sizes itself in pixels from a fixed track width
   instead. See `fillWidth` in `extension.js`.
@@ -136,24 +147,19 @@ cd /tmp/ziptest && unzip -q ~/src/codexbar-gnome/*.zip && ls -R
 
 ## Environment hazards
 
-- **`ui-test.sh` must kill its shell with `SIGTERM`, well inside its own
-  timeout.** A shell killed with `SIGKILL` writes
-  `$XDG_RUNTIME_DIR/gnome-shell-disable-extensions`. Ubuntu's
-  `org.gnome.Shell-disable-extensions.service` then sets
-  `disable-user-extensions=true`, which switches off *every* user extension at
-  the next login. The script also clears the flag if a run is cut short.
-- **`dbus-run-session` gives a new bus but not a new dconf database.** Enabling
-  the throwaway dumper writes to the real one, so `ui-test.sh` snapshots and
-  restores `enabled-extensions`. `GSETTINGS_BACKEND=keyfile` does **not** isolate
-  it; it is not honoured by the GLib in this environment.
+- **`ui-test.sh` runs in private XDG directories.** Keep it that way: a private
+  `XDG_CONFIG_HOME` is what isolates dconf (`dbus-run-session` alone does not, and
+  `GSETTINGS_BACKEND=keyfile` is not honoured), `XDG_DATA_HOME` protects the
+  installed extension, and `XDG_RUNTIME_DIR` contains the
+  `gnome-shell-disable-extensions` flag. A shell killed with `SIGKILL` writes that
+  flag, and in the real runtime directory it makes Ubuntu switch off every user
+  extension at the next login.
 - **`org.gnome.Shell.Eval` is unavailable** unless the session runs in unsafe
   mode. To inspect shell internals, probe from a companion extension instead,
   which is what `test/dumper` is for.
-- **Shell-process JS errors only appear in the shell log, not the errors file.**
-  `ui-test.sh` redirects `gnome-shell` output to `codexbar-ui-shell.log`, so
-  `codexbar-ui-errors.txt` only ever sees what `dbus-run-session` itself printed.
-  An earlier check grepped only that file and reported "clean" while the dumper
-  was throwing. The check scans both now.
+- **Shell-process JS errors only appear in the shell log,** and Preferences errors
+  only in the bus log. `ui-test.sh` scans both; checking one reads as a clean run
+  while the other throws.
 - **Code changes need a logout to take effect.** GNOME Shell caches extension
   ES modules for the session, so disable/enable over D-Bus silently serves stale
   code. A file that throws on enable will still "load" if this bites. Use
@@ -168,9 +174,9 @@ cd /tmp/ziptest && unzip -q ~/src/codexbar-gnome/*.zip && ls -R
 
 ## Adding a provider
 
-Nothing is required. Enable the provider in codexbar and the CLI returns it in
-`codexbar usage --format json`; the extension builds a tab, bars, a pace tick
-and a panel reading from the generic shape. The CLI is the integration point.
+Nothing is required. Enable the provider in CodexBar and the server returns it in
+`/usage`; the extension builds a tab, bars, a pace tick
+and a panel reading from the generic shape. The server is the integration point.
 
 Three tables are optional polish, and anything missing falls back gracefully:
 
@@ -182,6 +188,19 @@ Adding an entry is worth it only when a provider looks wrong, since none of them
 affect correctness.
 
 ## Changing the data model
+
+### Which source to use
+
+Anything `codexbar serve` reports comes from there. The browser helper exists
+only for data the server lacks: Codex token activity, OpenCode Console usage,
+and Codex credit or DeepSeek history when the server omits them (server data wins
+in `extension.js`). Do not add quota windows, plans, credits or balances to it.
+
+Use `/usage` and `/cost`, not `/dashboard/v1/snapshot`: the snapshot drops pace,
+window durations and balance amounts. `/usage` and `/cost` need the token only
+when the server listens beyond loopback, and `?refresh=1` on `/usage` forces a new
+measurement. A 504 means the server is still collecting and fixes itself on
+retry, which is why `ServerError.retryable` exists.
 
 ### Adding browser enrichment
 
@@ -222,10 +241,11 @@ virtual environments. `install.sh` installs that zip rather than copying the
 working tree. Test helper setup in an extracted temporary zip; never run
 `enable-service` against the real user merely to verify packaging.
 
-The CLI's JSON schema is the one external contract this depends on, and it can
+The server's JSON schema is the one external contract this depends on, and it can
 change without warning. `parse.js` and `cost.js` normalise it; `test-parse.js`
-and `test-cost.js` assert against fixtures captured from the real CLI in
-`fixtures/`. Re-capture them and check the tests when upgrading codexbar:
+and `test-cost.js` assert against fixtures in `fixtures/`. The CLI prints
+the same rows, so re-capture and check the tests when upgrading codexbar.
+`usage-serve.json` and `cost-serve.json` are synthetic and hold no account data:
 
 ```sh
 codexbar usage --format json --pretty > fixtures/usage-all.json
@@ -234,9 +254,12 @@ codexbar usage --provider deepseek --format json --pretty > fixtures/usage-deeps
 codexbar cost --provider all --format json --pretty > fixtures/cost-all.json
 ```
 
-Two shapes matter. Window providers (`opencodego`) send positional
+Three shapes matter. Window providers (`opencodego`) send positional
 `primary`/`secondary`/`tertiary` windows with `usedPercent`, `windowMinutes` and
 `resetsAt`, plus a matching `pace` object. Balance providers (`deepseek`) send a
 single window with no duration and no reset, only a `resetDescription`. A
 window is a meter only if it has `windowMinutes` or `resetsAt`; without one it
 is a balance and must not render as a bar, which would read as "exhausted".
+Named limits (`usage.extraRateWindows`, such as one model's weekly window) render
+as bars but do not drive the panel indicator while a main window exists, and
+`usageKnown: false` marks a placeholder percentage that must not be shown.

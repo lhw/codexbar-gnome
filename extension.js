@@ -2,8 +2,8 @@
 //
 // Widget layout follows the macOS CodexBar menu: a strip of provider icons,
 // the active provider's window meters, an optional balance block, a cost
-// summary, then footer actions. Providers come from one `codexbar usage` call,
-// so nothing is configured by hand.
+// summary, then footer actions. Providers come from one `codexbar serve`
+// request, so only the server address is configured by hand.
 
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
@@ -17,7 +17,7 @@ import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { ModalDialog } from "resource:///org/gnome/shell/ui/modalDialog.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
-import { fetchCost, fetchUsage, findCodexBar } from "./cli.js";
+import { fetchCost, fetchUsage } from "./server.js";
 import { parseUsagePayload } from "./parse.js";
 import { formatMoney, formatTokens, parseCostPayload } from "./cost.js";
 import { browserSessionMessage, validBrowserSessionError } from "./browser-status.js";
@@ -27,7 +27,6 @@ import {
   EXTENSION_REPO_URL,
   FORK_ORIGIN_EXTENSION_URL,
   FORK_ORIGIN_URL,
-  INSTALL_URL,
   LICENSE_URL,
   statusUrl,
   usageUrl,
@@ -55,6 +54,12 @@ const PANEL_BAR_INSET = 2;
 // Popup bar track. The popup sets min-width 320px and the content box pads 12px
 // per side, leaving this. Kept in sync with stylesheet.css.
 const BAR_WIDTH_PX = 296;
+
+// After a transient failure (server still starting, network not up at login),
+// retry with doubling delays instead of waiting for the next refresh.
+const RETRY_BASE_S = 15;
+// A server on another machine can run slightly ahead of this clock.
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 /**
  * Dimmed label.
@@ -100,7 +105,7 @@ function formatResetsIn(iso, now = new Date()) {
 function formatUpdated(iso, now = new Date()) {
   if (!iso) return "";
   const ms = now.getTime() - new Date(iso).getTime();
-  if (!Number.isFinite(ms) || ms < 0) return _("Updating...");
+  if (!Number.isFinite(ms) || ms < -CLOCK_SKEW_MS) return _("Updating...");
   const minutes = Math.floor(ms / 60000);
   if (minutes < 1) return _("Updated just now");
   if (minutes < 60) return _("Updated %dm ago").format(minutes);
@@ -119,7 +124,7 @@ function isExceedingPace(window) {
   const pace = window?.pace;
   if (!pace) return false;
 
-  // willLastToReset is the CLI's own verdict, but only the eta form carries it.
+  // willLastToReset is the server's own verdict, but only the eta form carries it.
   // Fall back to comparing against the expected percentage, which is always
   // present, and treat an unknown stage as "no opinion" rather than a warning.
   if (pace.willLastToReset === true) return false;
@@ -129,13 +134,13 @@ function isExceedingPace(window) {
     return Number(window.usedPercent) > expected;
   }
 
-  // No expected percentage: fall back to the stage names the CLI uses.
+  // No expected percentage: fall back to the stage names the server uses.
   return ["farAhead", "slightlyAhead", "ahead"].includes(pace.stage);
 }
 
 /**
- * Pace line, in the macOS wording. The CLI sends a ready-made summary, but it
- * is phrased for a terminal, so the stage and last-to-reset flags drive the
+ * Pace line, in the macOS wording. The server sends a ready-made summary, but
+ * it is phrased for a terminal, so the stage and last-to-reset flags drive the
  * short popup line instead.
  * @param {object|null} pace
  * @param {number} usedPercent
@@ -144,9 +149,10 @@ function isExceedingPace(window) {
 function formatPace(pace, usedPercent) {
   if (!pace) return "";
 
-  // Stages observed from the CLI: farAhead, slightlyAhead, ahead, behind,
+  // Stages observed from the server: onTrack, farAhead, slightlyAhead, ahead, behind,
   // slightlyBehind, farBehind.
   const lead = {
+    onTrack: _("On pace"),
     farAhead: _("Well ahead"),
     slightlyAhead: _("Slightly ahead"),
     ahead: _("Ahead"),
@@ -226,14 +232,43 @@ function fillWidth(trackWidth, percent, inset = 0) {
   return Math.max(1, Math.round((inner * clamped) / 100));
 }
 
-function activeProviderIndex(providers, currentIndex) {
-  if (providers[currentIndex] && providers[currentIndex].kind !== "error") {
-    return currentIndex;
+/**
+ * Where the selection lands after a refresh. Follows the provider and account
+ * rather than the position, which shifts when rows are added or removed.
+ * @param {Array<object>} providers New rows.
+ * @param {object|undefined} selected Previously selected row.
+ * @returns {number}
+ */
+function activeProviderIndex(providers, selected) {
+  const same = providers.findIndex((p) => p.id === selected?.id && p.account === selected?.account);
+  const index = same < 0 ? providers.findIndex((p) => p.id === selected?.id) : same;
+  if (index >= 0 && providers[index].kind !== "error") return index;
+  const available = providers.findIndex((p) => p.kind !== "error");
+  return Math.max(0, available < 0 ? index : available);
+}
+
+/**
+ * Seconds until the next retry, or 0 once the regular refresh is sooner.
+ * @param {number} attempt Consecutive failed attempts so far, from 0.
+ * @param {number} intervalS Regular refresh interval.
+ */
+function retryDelay(attempt, intervalS) {
+  const delay = RETRY_BASE_S * 2 ** attempt;
+  return delay < intervalS ? delay : 0;
+}
+
+/** Provider-reported spend, budget and prepaid balance as text lines. */
+function formatSpend(spend, money) {
+  if (!spend) return [];
+  const lines = [];
+  const label = spend.label || _("Spend");
+  if (spend.limit) {
+    lines.push(_("%s: %s of %s").format(label, money(spend.used || 0, spend.currency), money(spend.limit, spend.currency)));
+  } else if (spend.used) {
+    lines.push(_("%s: %s").format(label, money(spend.used, spend.currency)));
   }
-  const available = providers.findIndex((provider) => provider.kind !== "error");
-  return available < 0
-    ? Math.max(0, Math.min(currentIndex, providers.length - 1))
-    : available;
+  if (spend.balance) lines.push(_("Balance: %s").format(money(spend.balance, spend.currency)));
+  return lines;
 }
 
 function validBrowserSummary(data, profile, now = Date.now()) {
@@ -350,12 +385,12 @@ export default class CodexBarExtension extends Extension {
 
     this._providers = [];
     this._activeIndex = 0;
-    this._cost = null;
+    this._cost = [];
     this._browserSummaries = {};
     this._browserLoadGeneration = 0;
     this._stale = false;
     this._error = null;
-    this._refreshing = false;
+    this._retries = 0;
     this._cancellable = null;
 
     Main.panel.addToStatusArea(this.uuid, this._indicator);
@@ -363,6 +398,10 @@ export default class CodexBarExtension extends Extension {
     this._settings.connectObject(
       "changed::refresh-interval",
       () => this._setupTimer(),
+      "changed::server-url",
+      () => this._reconnect(),
+      "changed::server-token",
+      () => this._reconnect(),
       "changed::show-pace",
       () => this._updateUI(),
       "changed::primary-provider",
@@ -390,11 +429,9 @@ export default class CodexBarExtension extends Extension {
 
   disable() {
     this._clearTimer();
+    this._clearRetry();
     this._closeAbout();
-    if (this._cancellable) {
-      this._cancellable.cancel();
-      this._cancellable = null;
-    }
+    this._cancelRefresh();
     if (this._tickId) {
       GLib.Source.remove(this._tickId);
       this._tickId = null;
@@ -414,9 +451,9 @@ export default class CodexBarExtension extends Extension {
     this._panelTrack = null;
     this._panelFill = null;
     this._providers = [];
+    this._cost = [];
     this._browserSummaries = {};
     this._browserLoadGeneration++;
-    this._refreshing = false;
   }
 
   _clearTimer() {
@@ -424,6 +461,18 @@ export default class CodexBarExtension extends Extension {
       GLib.Source.remove(this._timeoutId);
       this._timeoutId = null;
     }
+  }
+
+  _clearRetry() {
+    if (this._retryId) {
+      GLib.Source.remove(this._retryId);
+      this._retryId = null;
+    }
+  }
+
+  _cancelRefresh() {
+    this._cancellable?.cancel();
+    this._cancellable = null;
   }
 
   _loadBrowserSummary() {
@@ -454,7 +503,7 @@ export default class CodexBarExtension extends Extension {
           this._browserSummaries[provider] = data;
           if (this._indicator.menu.isOpen) this._updateUI();
         } catch (e) {
-          // An absent or malformed optional cache does not affect CLI usage.
+          // An absent or malformed optional cache does not affect server usage.
           if (this._indicator && generation === this._browserLoadGeneration &&
               this._settings?.get_boolean("show-browser-summary") && profile === this._settings.get_string("browser-profile")) {
             delete this._browserSummaries[provider];
@@ -479,54 +528,95 @@ export default class CodexBarExtension extends Extension {
     );
   }
 
+  /** Drop everything from the previous server and start over. */
+  _reconnect() {
+    this._cancelRefresh();
+    this._providers = [];
+    this._cost = [];
+    this._error = null;
+    this._stale = false;
+    this._retries = 0;
+    this._refresh();
+    this._updateUI();
+  }
+
   /**
-   * Fetch usage and cost, then render. Keeps the previous data on screen if
-   * the fetch fails, so a transient CLI error does not blank the popup.
+   * Fetch usage and cost side by side, rendering each as it arrives: cost scans
+   * local history and can take far longer. Previous data stays on screen when a
+   * request fails, so a transient error does not blank the popup.
+   *
+   * The cancellable doubles as the identity of this run. A result is applied
+   * only while it is still current, so a run cancelled by disable() or a new
+   * server address can never touch the state of the one that replaced it.
+   * @param {boolean} force Ask the server for a new measurement.
    */
-  async _refresh() {
-    if (this._refreshing || !this._indicator) return;
-    this._refreshing = true;
-    this._cancellable = new Gio.Cancellable();
+  async _refresh(force = false) {
+    if (this._cancellable || !this._indicator) return;
+    this._clearRetry();
+    const cancellable = new Gio.Cancellable();
+    this._cancellable = cancellable;
+    const server = {
+      url: this._settings.get_string("server-url"),
+      token: this._settings.get_string("server-token"),
+    };
+    let retry = false;
 
-    try {
-      const payload = await fetchUsage(this._cancellable);
-      const { providers } = parseUsagePayload(payload);
-
-      // Cost is a separate command that only supports some providers. A failure
-      // here must not take the usage view down with it.
-      let cost = null;
+    const load = async (request, apply, fail) => {
+      let failure = null;
+      let rows = null;
       try {
-        cost = parseCostPayload(await fetchCost(this._cancellable));
+        rows = await request;
       } catch (e) {
-        cost = null;
+        failure = e;
       }
-
-      if (this._cancellable?.is_cancelled() || !this._indicator) return;
-
-      this._activeIndex = activeProviderIndex(providers, this._activeIndex);
-      this._providers = providers;
-      this._loadBrowserSummary();
-      this._cost = cost;
-      this._error = null;
-      this._stale = false;
-      if (this._activeIndex >= providers.length) this._activeIndex = 0;
+      if (this._cancellable !== cancellable) return;
       try {
+        if (failure) {
+          retry ||= failure.retryable === true;
+          fail(failure);
+        } else {
+          apply(rows);
+        }
         this._updateUI();
-      } catch (uiError) {
-        console.error(`[CodexBar] _updateUI failed: ${uiError}`);
+      } catch (e) {
+        console.error(`[CodexBar] could not show usage: ${e}`);
       }
-    } catch (e) {
-      if (this._cancellable?.is_cancelled() || !this._indicator) return;
-      this._error = e.message || String(e);
-      this._stale = this._providers.length > 0;
-      try {
-        this._updateUI();
-      } catch (uiError) {
-        console.error(`[CodexBar] _updateUI failed: ${uiError}`);
-      }
-    } finally {
-      this._refreshing = false;
-    }
+    };
+
+    await Promise.all([
+      load(fetchUsage(server, cancellable, force), (rows) => {
+        const selected = this._providers[this._activeIndex];
+        const { providers } = parseUsagePayload(rows);
+        this._activeIndex = activeProviderIndex(providers, selected);
+        this._providers = providers;
+        this._error = null;
+        this._stale = false;
+        this._loadBrowserSummary();
+      }, (e) => {
+        this._error = e.message || String(e);
+        this._stale = this._providers.length > 0;
+      }),
+      // Cost is optional, so a failure never replaces the usage view.
+      load(fetchCost(server, cancellable), (rows) => { this._cost = parseCostPayload(rows); }, () => {}),
+    ]);
+
+    if (this._cancellable !== cancellable) return;
+    this._cancellable = null;
+    // Nothing to show yet, so replace the loading message.
+    if (this._providers.length === 0) this._updateUI();
+    this._scheduleRetry(retry);
+  }
+
+  _scheduleRetry(needed) {
+    const interval = this._settings.get_int("refresh-interval") * 60;
+    const delay = needed ? retryDelay(this._retries, interval) : 0;
+    this._retries = needed ? this._retries + 1 : 0;
+    if (!delay) return;
+    this._retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
+      this._retryId = null;
+      this._refresh();
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   /**
@@ -564,7 +654,10 @@ export default class CodexBarExtension extends Extension {
    * @returns {number} 0 to 100.
    */
   _worstPercent(provider) {
-    const meters = provider.windows?.filter((w) => w.meter) || [];
+    // Named limits such as one model's weekly window do not block the whole
+    // provider, so they only count when nothing else is reported.
+    const main = provider.windows?.filter((w) => w.meter) || [];
+    const meters = main.length ? main : provider.extraWindows || [];
     if (meters.length === 0) return 0;
     return Math.max(...meters.map((w) => w.usedPercent));
   }
@@ -650,7 +743,7 @@ export default class CodexBarExtension extends Extension {
     add(_("Status Page"), "network-transmit-receive-symbolic", () => open(statusUrl(providerId()))());
     add(_("Refresh Now"), "view-refresh-symbolic", () => {
       this._indicator.menu.close();
-      this._refresh();
+      this._refresh(true);
     });
     add(_("Settings..."), "preferences-system-symbolic", () => {
       this._indicator.menu.close();
@@ -704,7 +797,7 @@ export default class CodexBarExtension extends Extension {
 
     for (const [label, url] of [
       [_("This extension"), EXTENSION_REPO_URL],
-      [_("codexbar CLI"), CLI_REPO_URL],
+      [_("CodexBar"), CLI_REPO_URL],
       [_("Upstream extension"), FORK_ORIGIN_URL],
       [_("Upstream on extensions.gnome.org"), FORK_ORIGIN_EXTENSION_URL],
       [_("License"), LICENSE_URL],
@@ -744,23 +837,20 @@ export default class CodexBarExtension extends Extension {
     this._contentBox.destroy_all_children();
     this._historyBox.removeAll();
 
-    if (!findCodexBar()) {
-      this._contentBox.add_child(this._messageBox(
-        _("codexbar not found"),
-        _("Install it, then refresh. See %s").replace("%s", INSTALL_URL),
-      ));
+    if (this._error && this._providers.length === 0) {
+      this._contentBox.add_child(this._messageBox(_("Could not read usage"), this._error));
       return;
     }
 
-    if (this._error && this._providers.length === 0) {
-      this._contentBox.add_child(this._messageBox(_("Could not read usage"), this._error));
+    if (this._providers.length === 0 && this._cancellable) {
+      this._contentBox.add_child(this._messageBox(_("CodexBar"), _("Loading usage...")));
       return;
     }
 
     if (this._providers.length === 0) {
       this._contentBox.add_child(this._messageBox(
         _("No providers enabled"),
-        _("Enable a provider in CodexBar, then refresh."),
+        _("Enable a provider on the CodexBar server, then refresh."),
       ));
       return;
     }
@@ -772,6 +862,9 @@ export default class CodexBarExtension extends Extension {
 
     if (provider.kind === "error") {
       this._contentBox.add_child(this._messageBox(provider.name, provider.error));
+      // Local cost history does not need a working provider login.
+      this._addCost(provider);
+      this._sizePopup();
       return;
     }
 
@@ -794,9 +887,14 @@ export default class CodexBarExtension extends Extension {
       const stale = dimLabel({ text: _("Showing last known values") });
       stale.opacity = FAINT_TEXT_OPACITY;
       this._contentBox.add_child(stale);
+      if (this._error) {
+        const reason = dimLabel({ text: this._error, width: BAR_WIDTH_PX });
+        reason.clutter_text.line_wrap = true;
+        this._contentBox.add_child(reason);
+      }
     }
 
-    for (const window of provider.windows) {
+    for (const window of [...provider.windows, ...provider.extraWindows]) {
       this._contentBox.add_child(
         window.meter ? this._buildMeter(window, provider.id === "codex") : this._buildBalance(window),
       );
@@ -810,6 +908,9 @@ export default class CodexBarExtension extends Extension {
     if (provider.plan && provider.id !== "codex") {
       const plan = provider.plan[0].toUpperCase() + provider.plan.slice(1);
       this._contentBox.add_child(dimLabel({ text: _("Plan: %s").format(plan) }));
+    }
+    for (const text of formatSpend(provider.spend, formatMoney)) {
+      this._contentBox.add_child(dimLabel({ text }));
     }
 
     for (const section of provider.details || []) {
@@ -828,15 +929,19 @@ export default class CodexBarExtension extends Extension {
       }
     }
 
-    if (this._cost?.providers?.some((entry) => entry.id === provider.id &&
-        [entry.todayCost, entry.todayTokens, entry.cost, entry.tokens].some((value) => value > 0))) {
-      this._contentBox.add_child(this._buildCost(provider.id));
+    this._addCost(provider);
+    if (provider.spendHistory) {
+      const { daily, currency } = provider.spendHistory;
+      this._addSpendHistory(_("Provider spend history"), daily, currency);
     }
 
     const profile = this._settings.get_string("browser-profile");
     const cachedBrowserSummary = this._browserSummaries?.[provider.id];
     const browserSummary = validBrowserSummary(cachedBrowserSummary, profile) ? cachedBrowserSummary : null;
-    if (["deepseek", "codex", "opencodego"].includes(provider.id)) {
+    // DeepSeek history needs no browser when the server already reports it.
+    const helperUseful = ["codex", "opencodego"].includes(provider.id) ||
+      (provider.id === "deepseek" && !provider.details?.some((section) => section.chart));
+    if (helperUseful) {
       const notice = browserHelperNotice(this._settings.get_boolean("show-browser-summary"), profile, browserSummary);
       if (notice) {
         const label = dimLabel({ text: notice, width: BAR_WIDTH_PX });
@@ -844,46 +949,40 @@ export default class CodexBarExtension extends Extension {
         this._contentBox.add_child(label);
       }
     }
-    if (browserSummary?.status === "error") {
+    if (helperUseful && browserSummary?.status === "error") {
       const label = dimLabel({ text: browserSessionMessage(browserSummary, _), width: BAR_WIDTH_PX });
       label.clutter_text.line_wrap = true;
       this._contentBox.add_child(label);
     }
-    if (provider.id === "deepseek" && browserSummary?.status !== "error" && browserSummary?.provider === "deepseek") {
+    if (provider.id === "deepseek" && helperUseful && browserSummary?.status !== "error" && browserSummary?.provider === "deepseek") {
       this._contentBox.add_child(this._buildBrowserSummary(browserSummary));
       this._addHistorySubmenu(_("Usage history · %s").format(browserSummary.periodLabel), browserSummary.daily || [], [
         { field: "cost", label: _("Spend"), format: (v) => this._browserMoney(browserSummary, v) },
         { field: "tokens", label: _("Tokens"), format: formatTokens },
       ]);
     }
-    if (provider.id === "codex" && browserSummary?.status !== "error" && browserSummary?.provider === "codex") {
-      const expected = typeof provider.account === "string" ? provider.account.trim().toLowerCase() : "";
-      const expectedHash = expected ? GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, expected, -1) : null;
-      if (!expected || (expectedHash && expectedHash === browserSummary.emailHash)) {
-        this._contentBox.add_child(this._buildBrowserWindows(
-          browserSummary.extraWindows || [], _("Codex web additional limits")));
-        if (Number.isFinite(browserSummary.credits) && browserSummary.credits > 0) {
-          this._contentBox.add_child(dimLabel({ text: _("Web credits: %s").format(browserSummary.credits.toFixed(2)) }));
-        }
-        this._addCodexHistory(browserSummary);
-        if (browserSummary.historyStatus === "requires-webkit-dashboard") {
-          this._contentBox.add_child(dimLabel({ text: _("Codex web usage history requires the upstream WebKit dashboard and is unavailable here") }));
-        }
-        for (const [history, valid, todayKey, periodKey, label, format] of [
-          [browserSummary.activityHistory, validActivityHistory, "todayTokens", "periodTokens", _("Web tokens"), formatTokens],
-          [browserSummary.creditHistory, validCreditHistory, "todayCredits", "periodCredits", _("Web credits"), (v) => v.toFixed(2)],
-        ]) {
-          if (!valid(history)) continue;
-          const text = nonzeroDetails([[history[todayKey], _("%s today").format(format(history[todayKey]))],
-            [history[periodKey], _("%s in last 30 days").format(format(history[periodKey]))]]);
-          if (text) this._contentBox.add_child(dimLabel({ text: `${label}: ${text}` }));
-        }
+    if (provider.id === "codex") {
+      const account = typeof provider.account === "string" ? provider.account.trim().toLowerCase() : "";
+      const accountHash = account ? GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, account, -1) : null;
+      const matches = browserSummary?.provider === "codex" && browserSummary.status !== "error" &&
+        (!accountHash || accountHash === browserSummary.emailHash);
+      // The server's credit history wins; token activity only exists in the browser.
+      const history = {
+        ...(matches ? browserSummary : {}),
+        ...(provider.creditHistory ? { creditHistory: provider.creditHistory, creditHistoryError: null } : {}),
+      };
+      this._addCodexHistory(history);
+      for (const [data, valid, todayKey, periodKey, label, format] of [
+        [history.activityHistory, validActivityHistory, "todayTokens", "periodTokens", _("Web tokens"), formatTokens],
+        [history.creditHistory, validCreditHistory, "todayCredits", "periodCredits", _("Web credits"), (v) => v.toFixed(2)],
+      ]) {
+        if (!valid(data)) continue;
+        const text = nonzeroDetails([[data[todayKey], _("%s today").format(format(data[todayKey]))],
+          [data[periodKey], _("%s in last 30 days").format(format(data[periodKey]))]]);
+        if (text) this._contentBox.add_child(dimLabel({ text: `${label}: ${text}` }));
       }
     }
     if (provider.id === "opencodego" && browserSummary?.status !== "error" && browserSummary?.provider === "opencodego") {
-      if (Number.isFinite(browserSummary.balanceUSD) && browserSummary.balanceUSD > 0) {
-        this._contentBox.add_child(dimLabel({ text: _("Prepaid Zen balance: $%s").format(Number(browserSummary.balanceUSD).toFixed(2)) }));
-      }
       if (browserSummary.consoleUsageError) {
         this._contentBox.add_child(dimLabel({ text: _(browserSummary.consoleUsageError) }));
       } else if (validConsoleUsage(browserSummary.consoleUsage)) {
@@ -914,8 +1013,14 @@ export default class CodexBarExtension extends Extension {
       }
     }
 
-    // Bars are sized in pixels against the track, so the popup needs a fixed
-    // width to fill. Without it the menu shrinks to the widest label.
+    this._sizePopup();
+  }
+
+  /**
+   * Bars are sized in pixels against the track, so the popup needs a fixed
+   * width to fill. Without it the menu shrinks to the widest label.
+   */
+  _sizePopup() {
     this._contentBox.set_style("min-width: 320px;");
     this._tabsBox.set_style("min-width: 320px;");
   }
@@ -1068,13 +1173,27 @@ export default class CodexBarExtension extends Extension {
     return box;
   }
 
+  /** Cost summary and daily chart, when the server has local history. */
+  _addCost(provider) {
+    const cost = this._cost.find((entry) => entry.id === provider.id);
+    if (!cost) return;
+    this._contentBox.add_child(this._buildCost(cost));
+    this._addSpendHistory(_("Local cost history"), cost.daily, cost.currency);
+  }
+
+  _addSpendHistory(title, daily, currency) {
+    this._addHistorySubmenu(title, daily, [
+      { field: "cost", label: _("Spend"), format: (v) => formatMoney(v, currency) },
+      { field: "tokens", label: _("Tokens"), format: formatTokens },
+    ]);
+  }
+
   /**
-   * The macOS cost summary: today and the last 30 days, cost and tokens.
+   * The macOS cost summary: today and the reporting period, cost and tokens.
+   * @param {object} providerCost Entry from cost.js.
    * @returns {St.BoxLayout}
    */
-  _buildCost(providerId) {
-    const providerCost = this._cost.providers.find((entry) => entry.id === providerId);
-    if (!providerCost) return new St.Widget();
+  _buildCost(providerCost) {
     const box = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, x_expand: true });
     box.add_child(new St.Label({ text: _("Local cost estimate"), style_class: "codexbar-section" }));
 
@@ -1089,7 +1208,7 @@ export default class CodexBarExtension extends Extension {
     };
 
     row(_("Today"), providerCost.todayCost, providerCost.todayTokens);
-    row(_("All time"), providerCost.cost, providerCost.tokens);
+    row(providerCost.periodLabel || _("Total"), providerCost.cost, providerCost.tokens);
     return box;
   }
 
@@ -1159,8 +1278,8 @@ export default class CodexBarExtension extends Extension {
         if (history.eventsPartial) item.menu.box.add_child(dimLabel({ text: _("Most recent events only"), style_class: "codexbar-subtitle codexbar-history-inset" }));
       }
     };
-    add(_("Token activity"), activityValid ? data.activityHistory : null, "tokens", formatTokens, data.activityHistoryError || (!activityValid ? _("Token activity unavailable") : ""));
-    add(_("Credits"), creditsValid ? data.creditHistory : null, "credits", (v) => `${Number(v).toFixed(2)}`, data.creditHistoryError || (!creditsValid ? _("Credit history unavailable") : ""));
+    add(_("Token activity"), activityValid ? data.activityHistory : null, "tokens", formatTokens, data.activityHistoryError || (data.activityHistory && !activityValid ? _("Token activity unavailable") : ""));
+    add(_("Credits"), creditsValid ? data.creditHistory : null, "credits", (v) => `${Number(v).toFixed(2)}`, data.creditHistoryError || (data.creditHistory && !creditsValid ? _("Credit history unavailable") : ""));
     this._historyBox.addMenuItem(item);
   }
 
@@ -1200,30 +1319,6 @@ export default class CodexBarExtension extends Extension {
       row.add_child(button);
     });
     menu.box.add_child(row);
-  }
-
-  _buildBrowserWindows(windows, title) {
-    const box = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, x_expand: true });
-    if (!windows.length) return box;
-    box.add_child(new St.Label({ text: title, style_class: "codexbar-section" }));
-    for (const window of windows) {
-      const row = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, x_expand: true });
-      row.add_child(dimLabel({ text: window.label }));
-      const track = new St.Widget({ style_class: "codexbar-bar-track", width: BAR_WIDTH_PX, height: 8 });
-      const percent = Math.max(0, Math.min(100, Number(window.usedPercent) || 0));
-      track.add_child(new St.Widget({
-        style_class: "codexbar-bar-fill",
-        width: fillWidth(BAR_WIDTH_PX, percent),
-        height: 8,
-        x: 0,
-        style: `background-color: ${barColor(percent)};`,
-      }));
-      track.accessible_name = _("%s: %d%% used").format(window.label, percent);
-      row.add_child(track);
-      row.add_child(dimLabel({ text: _("%d%% used").format(percent) }));
-      box.add_child(row);
-    }
-    return box;
   }
 
   /**
