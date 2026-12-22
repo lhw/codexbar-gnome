@@ -7,4 +7,4 @@ schemas/gschemas.compiled
 Thumbs.db
 **/.venv/
 **/__pycache__/
-# ui-test scratch
+**/.ruff_cache/

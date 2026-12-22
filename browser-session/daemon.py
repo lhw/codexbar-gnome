@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import datetime as dt
 import hashlib
 from html.parser import HTMLParser
+import http.client
 import json
 import os
 import re
@@ -18,7 +19,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 
 import cramjam
@@ -446,8 +446,8 @@ def request_json(url, token_or_cookies, *, platform=False, headers=None, query=N
         with HTTP.open(req, timeout=15) as response:
             if response.status != 200:
                 raise SessionError(f"HTTP {response.status}")
-            raw = response.read(4 * 1024 * 1024 + 1)
-            if len(raw) > 4 * 1024 * 1024:
+            raw = response.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
                 raise SessionError("provider response exceeds 4 MiB safety limit")
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
@@ -458,7 +458,8 @@ def request_json(url, token_or_cookies, *, platform=False, headers=None, query=N
         if exc.code == 403:
             raise SessionError("provider access denied", status=403, code="access-denied") from None
         raise SessionError(f"HTTP {exc.code}", status=exc.code) from None
-    except urllib.error.URLError as exc:
+    except (OSError, http.client.HTTPException):
+        # Includes URLError plus timeouts and truncation while reading the body.
         raise SessionError("network request failed", code="network-error") from None
 
 
@@ -510,116 +511,6 @@ def cookie_header(cookies):
     return "; ".join(f"{key}={value}" for key, value in cookies.items())
 
 
-def opencode_server_text(cookies, server_id, *, args=None, referer="https://opencode.ai", method="GET"):
-    query = {"id": server_id}
-    if args is not None and method == "GET":
-        query["args"] = json.dumps(args, separators=(",", ":"))
-    url = "https://opencode.ai/_server" + ("?" + urllib.parse.urlencode(query) if method == "GET" else "")
-    headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items()),
-               "Accept": "text/javascript, application/json;q=0.9, */*;q=0.8",
-               "X-Server-Id": server_id, "X-Server-Instance": "server-fn:" + str(uuid.uuid4()),
-               "Origin": "https://opencode.ai", "Referer": referer}
-    body = json.dumps(args, separators=(",", ":")).encode() if method != "GET" and args is not None else None
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with HTTP.open(req, timeout=15) as response:
-            if response.status != 200:
-                raise SessionError(f"HTTP {response.status}")
-            raw = response.read(4 * 1024 * 1024 + 1)
-            if len(raw) > 4 * 1024 * 1024:
-                raise SessionError("OpenCode response exceeds 4 MiB safety limit")
-            return raw.decode("utf-8", "strict")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 403 and exc.headers and exc.headers.get("cf-mitigated", "").lower() == "challenge":
-            raise SessionError("Cloudflare challenge", status=403, code="cloudflare-challenge") from None
-        if exc.code == 401:
-            raise SessionError("browser session expired or rejected", status=401, code="session-invalid") from None
-        if exc.code == 403:
-            raise SessionError("provider access denied", status=403, code="access-denied") from None
-        raise SessionError(f"HTTP {exc.code}") from None
-    except (urllib.error.URLError, UnicodeError):
-        raise SessionError("OpenCode legacy request failed") from None
-
-
-def opencode_workspace_ids(text):
-    ids = list(dict.fromkeys(re.findall(r'id\s*:\s*["\'](wrk_[A-Za-z0-9_-]+)["\']', text)))
-    try:
-        root = json.loads(text)
-    except ValueError:
-        return ids
-    def visit(value):
-        if isinstance(value, dict):
-            for item in value.values():
-                visit(item)
-        elif isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, str) and re.fullmatch(r"wrk_[A-Za-z0-9_-]+", value) and value not in ids:
-            ids.append(value)
-    visit(root)
-    return ids
-
-
-def parse_opencode_legacy(text):
-    try:
-        root = json.loads(text)
-    except ValueError:
-        root = None
-    stack = [root] if root is not None else []
-    while stack:
-        current = stack.pop()
-        if isinstance(current, dict):
-            if isinstance(current.get("rollingUsage"), dict):
-                break
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-    else:
-        current = {}
-    now = dt.datetime.now(dt.timezone.utc)
-    windows = []
-    for key, label in (("rollingUsage", "5 hours"), ("weeklyUsage", "Weekly")):
-        meter = current.get(key) if isinstance(current, dict) else None
-        if isinstance(meter, dict):
-            percent, reset = scalar(meter.get("usagePercent")), scalar(meter.get("resetInSec"))
-        else:
-            match = re.search(rf"{key}[^}}]*?usagePercent\s*:\s*([0-9]+(?:\.[0-9]+)?)", text)
-            reset_match = re.search(rf"{key}[^}}]*?resetInSec\s*:\s*([0-9]+)", text)
-            percent = scalar(match.group(1)) if match else None
-            reset = scalar(reset_match.group(1)) if reset_match else None
-        if percent is None or percent > 100:
-            raise SessionError("OpenCode legacy response has incomplete usage meters")
-        window = {"label": label, "usedPercent": percent}
-        if reset is not None:
-            window["resetsAt"] = (now + dt.timedelta(seconds=reset)).isoformat()
-        windows.append(window)
-    if len(windows) != 2:
-        raise SessionError("OpenCode legacy response has incomplete usage meters")
-    return {"provider": "opencodego", "updatedAt": now.isoformat(), "windows": windows}
-
-
-def opencode_legacy(cookies):
-    workspace_server_id = "def39973159c7f0483d8793a822b8dbb10d067e12c65455fcb4608459ba0234f"
-    usage_server_id = "7abeebee372f304e050aaaf92be863f4a86490e382f8c79db68fd94040d691b4"
-    ids = opencode_workspace_ids(opencode_server_text(cookies, workspace_server_id))
-    if len(ids) != 1:
-        raise SessionError("OpenCode legacy session must resolve to exactly one workspace")
-    workspace_id = ids[0]
-    referer = f"https://opencode.ai/workspace/{workspace_id}/go"
-    text = opencode_server_text(cookies, usage_server_id, args=[workspace_id], referer=referer)
-    if text.strip().lower() == "null" or re.search(r"\]\s*=\s*\[\s*\]\s*,\s*null\s*\)\s*$", text):
-        raise SessionError("OpenCode workspace has no subscription usage")
-    try:
-        parse_opencode_legacy(text)
-    except SessionError:
-        text = opencode_server_text(cookies, usage_server_id, args=[workspace_id], referer=referer, method="POST")
-    result = parse_opencode_legacy(text)
-    result["legacy"] = True
-    return result
-
-
 def deepseek_call(token, endpoint, query):
     body = request_json("https://platform.deepseek.com/api/v0/" + endpoint, token, platform=True, query=query)
     if not isinstance(body, dict):
@@ -649,20 +540,6 @@ def scalar(value):
         return number if number >= 0 and number < 1e18 else None
     except (TypeError, ValueError):
         return None
-
-
-def iso_timestamp(value):
-    try:
-        if isinstance(value, (int, float)):
-            return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat()
-        if isinstance(value, str):
-            parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                return None
-            return parsed.astimezone(dt.timezone.utc).isoformat()
-    except (OverflowError, OSError, ValueError):
-        pass
-    return None
 
 
 def safe_label(value):
@@ -940,61 +817,18 @@ def normalize_opencode_usage(summary, hours, models, since, now):
 
 
 def opencode(cookies):
-    try:
-        orgs = request_json("https://opencode.ai/console/api/orgs", cookies)
-    except SessionError as exc:
-        if "HTTP 404" in str(exc):
-            return opencode_legacy(cookies)
-        raise
+    # Go quota windows and the Zen balance come from codexbar serve; only the
+    # organization-wide Console usage needs a browser session.
+    orgs = request_json("https://opencode.ai/console/api/orgs", cookies)
     if not isinstance(orgs, list) or len(orgs) != 1:
-        raise SessionError("OpenCode Console returned no organizations")
+        raise SessionError("OpenCode Console did not return exactly one organization")
     org_id = orgs[0].get("id") if isinstance(orgs[0], dict) else None
     if not isinstance(org_id, str) or not org_id:
         raise SessionError("OpenCode Console organization response is unsupported")
     if len(org_id) > 200 or not all(c.isalnum() or c in "_-" for c in org_id):
         raise SessionError("OpenCode Console organization id is malformed")
     headers = {"x-org-id": org_id}
-    try:
-        status = request_json("https://opencode.ai/console/api/go/status", cookies, headers=headers)
-    except SessionError as exc:
-        if "HTTP 404" in str(exc):
-            return opencode_legacy(cookies)
-        raise
-    if status is None or (isinstance(status, dict) and status.get("access") is None):
-        raise SessionError("OpenCode account has no Go subscription")
-    if not isinstance(status, dict) or not isinstance(status.get("access"), dict):
-        raise SessionError("OpenCode Go response is unsupported")
-    access = status["access"]
-    meters = access.get("meters")
-    if not isinstance(meters, dict) or not isinstance(meters.get("fiveHour"), dict):
-        raise SessionError("OpenCode Go response has no five-hour meter")
-    windows = []
-    for key, label in (("fiveHour", "5 hours"), ("week", "Weekly"), ("month", "Monthly")):
-        meter = meters.get(key)
-        if not isinstance(meter, dict):
-            continue
-        used, limit = scalar(meter.get("usedMicroCents")), scalar(meter.get("limitMicroCents"))
-        if used is None or limit is None or limit <= 0:
-            continue
-        reset = iso_timestamp(meter.get("resetsAt") or (access.get("endsAt") if key == "month" else None))
-        window = {"label": label, "usedPercent": max(0, min(100, used * 100 / limit))}
-        if reset: window["resetsAt"] = reset
-        windows.append(window)
-    if not windows:
-        raise SessionError("OpenCode Go response has no usable quota meters")
-    try:
-        billing = request_json("https://opencode.ai/console/api/billing/status", cookies, headers=headers)
-    except SessionError:
-        billing = None  # Optional balance failure does not discard valid quota windows.
-    raw_balance = billing.get("balanceMicroCents") if isinstance(billing, dict) and billing.get("mode") == "pay-as-you-go" else None
-    try:
-        balance = float(raw_balance)
-        if not abs(balance) < 1e18: balance = None
-    except (TypeError, ValueError):
-        balance = None
-    result = {"provider": "opencodego", "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(), "windows": windows}
-    if balance is not None:
-        result["balanceUSD"] = balance / 100_000_000
+    result = {"provider": "opencodego", "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
     now = dt.datetime.now(dt.timezone.utc)
     since_dt = now - dt.timedelta(hours=24)
     since = since_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -1035,19 +869,6 @@ def find_email(value):
 
 def email_fingerprint(email):
     return hashlib.sha256(email.strip().casefold().encode("utf-8")).hexdigest() if email else None
-
-
-def codex_window(window, label):
-    if not isinstance(window, dict):
-        return None
-    used, seconds, reset = window.get("used_percent"), window.get("limit_window_seconds"), window.get("reset_at")
-    used, seconds = scalar(used), scalar(seconds)
-    if used is None or seconds is None:
-        return None
-    result = {"label": label, "usedPercent": max(0, min(100, used)), "windowMinutes": int(seconds // 60)}
-    if reset := iso_timestamp(reset):
-        result["resetsAt"] = reset
-    return result
 
 
 def _history_count(value):
@@ -1122,114 +943,55 @@ def normalize_codex_credits(payload, today):
             "periodCredits": period, "events": rows, "eventsPartial": len(normalized) > 10}
 
 
-def _codex_optional_history(url, auth, headers, normalizer, today):
-    try:
-        return normalizer(request_json(url, auth, headers=headers), today)
-    except (SessionError, ValueError, TypeError, OverflowError, json.JSONDecodeError):
-        return None
+def _valid_bearer(session):
+    token = session.get("accessToken") if isinstance(session, dict) else None
+    return token if isinstance(token, str) and token and not any(ord(c) < 33 or ord(c) == 127 for c in token) else None
 
 
 def codex(cookies, expected_email=None, flaresolverr_url=None):
-    session = None
-    auth_headers = {"Cookie": cookie_header(cookies)}
-    user_agent = "CodexBar browser-session helper"
+    """Fetch Codex web history. Quotas, credits and plan come from codexbar serve."""
+    session_url = "https://chatgpt.com/api/auth/session"
+    headers = {}
+    solved = False
     try:
-        usage = request_json("https://chatgpt.com/backend-api/wham/usage", cookies)
+        session = request_json(session_url, cookies)
     except SessionError as exc:
-        user_agent = "CodexBar browser-session helper"
-        if exc.status == 403 and str(exc) == "Cloudflare challenge" and flaresolverr_url:
-            session, cookies, user_agent = flaresolverr_json(flaresolverr_url, "https://chatgpt.com/api/auth/session", cookies)
-        elif exc.status == 401:
-            try:
-                session = request_json("https://chatgpt.com/api/auth/session", cookies)
-            except SessionError as session_exc:
-                if session_exc.status != 403 or str(session_exc) != "Cloudflare challenge" or not flaresolverr_url:
-                    raise
-                session, cookies, user_agent = flaresolverr_json(flaresolverr_url, "https://chatgpt.com/api/auth/session", cookies)
-        else:
+        if exc.error_code != "cloudflare-challenge" or not flaresolverr_url:
             raise
-        if (not isinstance(session, dict) or not isinstance(session.get("accessToken"), str) or
-                not session["accessToken"] or any(ord(char) < 33 or ord(char) == 127 for char in session["accessToken"])):
-            raise SessionError("Codex browser session has no bearer authorization", code="session-invalid")
-        email = find_email(session)
-        if expected_email and (not email or email.casefold() != expected_email.strip().casefold()):
-            raise SessionError("Codex browser session email does not match the selected Codex account")
-        try:
-            usage = request_json("https://chatgpt.com/backend-api/wham/usage", session["accessToken"],
-                                 headers={"Cookie": cookie_header(cookies), "User-Agent": user_agent})
-            auth_headers = {"Cookie": cookie_header(cookies), "User-Agent": user_agent}
-        except SessionError as retry:
-            if flaresolverr_url and retry.status == 403 and str(retry) == "Cloudflare challenge":
-                raise SessionError("Cloudflare still blocks the API after FlareSolverr; clearance may be tied to the solver's network or browser", code="cloudflare-challenge") from None
-            raise
-    if session is None:
-        try:
-            session = request_json("https://chatgpt.com/api/auth/session", cookies)
-        except SessionError:
-            if expected_email:
-                raise SessionError("Codex browser session email could not be verified") from None
-            session = None
+        session, cookies, user_agent = flaresolverr_json(flaresolverr_url, session_url, cookies)
+        headers["User-Agent"] = user_agent
+        solved = True
+    bearer = _valid_bearer(session)
+    if not bearer:
+        raise SessionError("Codex browser session has no bearer authorization", code="session-invalid")
     email = find_email(session)
     if expected_email and (not email or email.casefold() != expected_email.strip().casefold()):
         raise SessionError("Codex browser session email does not match the selected Codex account")
-    if (isinstance(session, dict) and isinstance(session.get("accessToken"), str) and session["accessToken"] and
-            not any(ord(char) < 33 or ord(char) == 127 for char in session["accessToken"])):
-        history_auth = session["accessToken"]
-    else:
-        history_auth = cookies
-    if not isinstance(usage, dict):
-        raise SessionError("Codex web usage response is unsupported")
-    rate = usage.get("rate_limit")
-    if not isinstance(rate, dict):
-        rate = {}
-    primary = codex_window(rate.get("primary_window"), "Session")
-    secondary = codex_window(rate.get("secondary_window"), "Weekly")
-    if not primary and not secondary:
-        raise SessionError("Codex web usage response has no rate limits")
-    extra = []
-    extras = usage.get("additional_rate_limits")
-    if not isinstance(extras, list):
-        extras = []
-    for item in extras:
-        if not isinstance(item, dict):
-            continue
-        rate_limit = item.get("rate_limit") if isinstance(item, dict) else None
-        if not isinstance(rate_limit, dict):
-            continue
-        window = codex_window((rate_limit or {}).get("primary_window"), safe_label(item.get("limit_name")) or "Extra")
-        if window:
-            extra.append(window)
-    credits = usage.get("credits") if isinstance(usage.get("credits"), dict) else {}
-    spend_control = usage.get("spend_control")
-    if not isinstance(spend_control, dict):
-        spend_control = {}
-    individual = usage.get("individual_limit") or rate.get("individual_limit") or spend_control.get("individual_limit")
-    limit = None
-    if isinstance(individual, dict):
-        used, maximum = scalar(individual.get("used")), scalar(individual.get("limit"))
-        if used is not None and maximum is not None:
-            limit = {"used": used, "limit": maximum}
-            if reset := iso_timestamp(individual.get("reset_at") or individual.get("resets_at")):
-                limit["resetsAt"] = reset
+    headers["Cookie"] = cookie_header(cookies)
+
     today = dt.datetime.now(dt.timezone.utc).date()
-    activity = _codex_optional_history("https://chatgpt.com/backend-api/wham/profiles/me", history_auth,
-                                       auth_headers, normalize_codex_activity, today)
-    credit_headers = {**auth_headers, "x-openai-codex-usage-categories": "1"}
-    credit_history = _codex_optional_history("https://chatgpt.com/backend-api/wham/usage/credit-usage-events",
-                                             history_auth, credit_headers, normalize_codex_credits, today)
-    result = {"provider": "codex", "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(), "emailHash": email_fingerprint(email),
-            "plan": safe_label(usage.get("plan_type")),
-            "windows": [w for w in (primary, secondary) if w], "extraWindows": extra,
-            "credits": scalar(credits.get("balance")) if credits.get("has_credits") and not credits.get("unlimited") else None,
-            "creditLimit": limit}
-    if activity is None:
-        result["activityHistoryError"] = "Token activity unavailable"
-    else:
-        result["activityHistory"] = activity
-    if credit_history is None:
-        result["creditHistoryError"] = "Credit history unavailable"
-    else:
-        result["creditHistory"] = credit_history
+    result = {"provider": "codex", "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+              "emailHash": email_fingerprint(email)}
+    failures = []
+    for key, message, path, extra, normalizer in (
+            ("activityHistory", "Token activity unavailable", "profiles/me", {}, normalize_codex_activity),
+            ("creditHistory", "Credit history unavailable", "usage/credit-usage-events",
+             {"x-openai-codex-usage-categories": "1"}, normalize_codex_credits)):
+        try:
+            result[key] = normalizer(request_json("https://chatgpt.com/backend-api/wham/" + path, bearer,
+                                                  headers={**headers, **extra}), today)
+        except (SessionError, ValueError, TypeError, OverflowError) as exc:
+            result[key + "Error"] = message
+            failures.append(exc)
+    if len(failures) == 2:
+        # Nothing usable: report the real cause instead of publishing an empty success.
+        cause = next((exc for exc in failures if isinstance(exc, SessionError)), None)
+        if cause is None:
+            raise SessionError("Codex web history response is unsupported")
+        if solved and cause.error_code == "cloudflare-challenge":
+            raise SessionError("Cloudflare still blocks the API after FlareSolverr; clearance may be tied to the solver's network or browser",
+                               code="cloudflare-challenge")
+        raise cause
     return result
 
 
@@ -1241,7 +1003,7 @@ register_provider(Provider(
 register_provider(Provider(
     "opencodego", "cookies", domains=("opencode.ai",),
     cookie_names=("auth", "__Host-auth", "__Host-console_session"),
-    request_paths=("/_server", "/console/api/orgs"),
+    request_paths=("/console/api/orgs",),
     discover_profiles=lambda: firefox_profiles(),
     read_session=lambda profile: firefox_cookies(profile, "opencodego"),
     fetch=lambda session, _options: opencode(session)))
@@ -1251,7 +1013,7 @@ register_provider(Provider(
                   "next-auth.session-token", "__Secure-authjs.session-token", "authjs.session-token"),
     token_bases=("__Secure-next-auth.session-token", "next-auth.session-token",
                  "__Secure-authjs.session-token", "authjs.session-token"),
-    request_paths=("/api/auth/session", "/backend-api/wham/usage"),
+    request_paths=("/api/auth/session", "/backend-api/wham/profiles/me"),
     discover_profiles=firefox_profiles,
     read_session=lambda profile: firefox_cookies(profile, "codex"),
     fetch=lambda session, options: codex(session, options.get("codex_email"), options.get("flaresolverr_url")),

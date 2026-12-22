@@ -1,5 +1,5 @@
-// Pure parsing of `codexbar cost --format json` into the two rows the popup
-// shows. No gi:// imports.
+// Pure parsing of `GET /cost` from `codexbar serve` into the summary rows and
+// daily history the popup shows. No gi:// imports.
 
 /**
  * @param {number} value
@@ -30,46 +30,38 @@ export function formatTokens(value) {
   return `${(n / 1_000_000).toFixed(1)}M`;
 }
 
+const amount = (value) => (Number.isFinite(value) && value > 0 ? value : 0);
+
 /**
- * Parse the CLI payload into a cost summary.
- * `codexbar cost` only supports a subset of providers, so the payload can be
- * a mix of entries and per-provider error objects. Entries with no usage are
- * dropped; an all-error payload yields null so the caller hides the section.
+ * Parse the payload into per-provider cost. Only some providers support cost,
+ * so the payload can mix entries and error objects. Entries with neither spend
+ * nor tokens are dropped.
  *
- * @param {unknown} payload Parsed JSON from `codexbar cost --format json`.
- * @returns {{total: number, totalTokens: number, currency: string,
- *            providers: Array<object>}|null}
+ * @param {unknown} payload Parsed JSON from `GET /cost`.
+ * @returns {Array<object>}
  */
 export function parseCostPayload(payload) {
-  const list = Array.isArray(payload) ? payload : [];
-  const providers = [];
+  return (Array.isArray(payload) ? payload : []).flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || !entry.provider || entry.error) return [];
+    const cost = amount(entry.totals?.totalCost);
+    const tokens = amount(entry.totals?.totalTokens);
+    if (!cost && !tokens) return [];
 
-  for (const entry of list) {
-    if (!entry || typeof entry !== "object" || entry.error) continue;
-    const cost = entry.totals?.totalCost;
-    const tokens = entry.totals?.totalTokens;
-    if (!Number.isFinite(Number(cost)) && !Number.isFinite(Number(tokens))) continue;
-    // A provider with neither spend nor tokens has nothing to show.
-    if (!Number(cost) && !Number(tokens)) continue;
-
-    providers.push({
-      id: entry.provider,
-      cost: Number(cost) || 0,
-      tokens: Number(tokens) || 0,
+    const daily = (Array.isArray(entry.daily) ? entry.daily : [])
+      .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day?.date))
+      .map((day) => ({ date: day.date, cost: amount(day.totalCost), tokens: amount(day.totalTokens) }))
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .slice(-31);
+    return [{
+      id: String(entry.provider),
+      // The period follows the server's setting, so never assume 30 days.
+      periodLabel: typeof entry.historyLabel === "string" ? entry.historyLabel.slice(0, 80) : "",
+      cost,
+      tokens,
       currency: entry.currencyCode || "USD",
-      todayCost: Number(entry.sessionCostUSD) || 0,
-      todayTokens: Number(entry.sessionTokens) || 0,
-    });
-  }
-
-  if (providers.length === 0) return null;
-
-  return {
-    total: providers.reduce((sum, p) => sum + p.cost, 0),
-    totalTokens: providers.reduce((sum, p) => sum + p.tokens, 0),
-    today: providers.reduce((sum, p) => sum + p.todayCost, 0),
-    todayTokens: providers.reduce((sum, p) => sum + p.todayTokens, 0),
-    currency: providers[0].currency,
-    providers,
-  };
+      todayCost: amount(entry.sessionCostUSD),
+      todayTokens: amount(entry.sessionTokens),
+      daily,
+    }];
+  });
 }

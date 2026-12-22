@@ -42,34 +42,20 @@ const [ok, bytes] = GLib.file_get_contents(
   GLib.build_filenamev([ROOT, "fixtures", "cost-all.json"]),
 );
 const real = parseCostPayload(JSON.parse(new TextDecoder().decode(bytes)));
-check("all-zero payload", real, null);
+check("all-zero payload", real, []);
 
-console.log("payload with spend sums into the two rows");
-const spent = parseCostPayload([
-  { provider: "codex", currencyCode: "USD", totals: { totalCost: 12.5, totalTokens: 1_500_000 }, sessionCostUSD: 0.04, sessionTokens: 15_000 },
-  { provider: "claude", currencyCode: "USD", totals: { totalCost: 241.74, totalTokens: 216_500_000 }, sessionCostUSD: 0, sessionTokens: 0 },
-]);
-check("total cost", spent.total, 254.24);
-check("total tokens", spent.totalTokens, 218_000_000);
-check("today cost", spent.today, 0.04);
-check("today tokens", spent.todayTokens, 15_000);
-check("currency", spent.currency, "USD");
-check("provider count", spent.providers.length, 2);
-
-console.log("per-provider errors and empties are skipped");
-const mixed = parseCostPayload([
-  { provider: "opencodego", error: { message: "cost is only supported for..." } },
-  { provider: "codex", totals: { totalCost: 0, totalTokens: 0 } },
-  { provider: "claude", totals: { totalCost: 3, totalTokens: 100 } },
-]);
-check("one survivor", mixed.providers.length, 1);
-check("survivor id", mixed.providers[0].id, "claude");
+console.log("server payload keeps the period and daily history");
+const [, serveBytes] = GLib.file_get_contents(GLib.build_filenamev([ROOT, "fixtures", "cost-serve.json"]));
+const [claude, cursor, ...rest] = parseCostPayload(JSON.parse(new TextDecoder().decode(serveBytes)));
+check("error rows are skipped", rest, []);
+check("period labels come from the server", [claude.periodLabel, cursor.periodLabel], ["Last 30 days", "This month"]);
+check("totals", [claude.cost, claude.tokens, claude.todayCost, claude.todayTokens], [10.5, 21000, 3, 3000]);
+check("daily history", [claude.daily.length, claude.daily.at(-1)], [7, { date: "2026-12-22", cost: 3, tokens: 6000 }]);
 
 console.log("malformed payloads do not throw");
-check("null", parseCostPayload(null), null);
-check("empty", parseCostPayload([]), null);
-check("not an array", parseCostPayload({ totalCost: 5 }), null);
-check("null entries", parseCostPayload([null, undefined]), null);
+check("no usable rows", [null, [], { totalCost: 5 }, [null, undefined], [{ provider: "x" }]].map(parseCostPayload),
+  [[], [], [], [], []]);
+check("bad days are dropped", parseCostPayload([{ provider: "x", totals: { totalCost: 1 }, daily: [null, { date: "today" }] }])[0].daily, []);
 
 console.log("");
 console.log(`${passed} passed, ${failed} failed`);

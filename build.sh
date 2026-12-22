@@ -10,7 +10,7 @@ echo "Compiling schemas..."
 glib-compile-schemas schemas/
 
 echo "Running tests..."
-for t in test-parse test-cost test-display test-links test-prefs test-cli; do
+for t in test-parse test-cost test-display test-links test-prefs test-server; do
   result="$(gjs -m "test/$t.js" 2>&1 | sed 's/^Gjs-Console-Message: [0-9:.]* //' | tail -1)"
   echo "  $t: $result"
   case "$result" in
@@ -35,7 +35,7 @@ echo "Packing $UUID..."
 gnome-extensions pack \
     --extra-source=extension.js \
     --extra-source=prefs.js \
-    --extra-source=cli.js \
+    --extra-source=server.js \
     --extra-source=parse.js \
     --extra-source=cost.js \
     --extra-source=browser-status.js \

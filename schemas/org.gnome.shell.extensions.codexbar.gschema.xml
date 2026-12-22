@@ -1,11 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="org.gnome.shell.extensions.codexbar" path="/org/gnome/shell/extensions/codexbar/">
+    <key name="server-url" type="s">
+      <default>'http://127.0.0.1:8080'</default>
+      <summary>Address of codexbar serve</summary>
+      <description>Base URL of the CodexBar server that supplies usage and cost. The default matches codexbar serve on this computer.</description>
+    </key>
+    <key name="server-token" type="s">
+      <default>''</default>
+      <summary>Dashboard token for codexbar serve</summary>
+      <description>Sent only as an Authorization header to server-url. Required when the server listens on a network address; stored unencrypted in the user's dconf database.</description>
+    </key>
     <key name="refresh-interval" type="i">
       <range min="1" max="240"/>
       <default>15</default>
       <summary>Refresh interval in minutes</summary>
-      <description>How often to poll the codexbar CLI. Countdowns between fetches still tick every minute.</description>
+      <description>How often to ask the CodexBar server for usage. Countdowns between fetches still tick every minute.</description>
     </key>
     <key name="show-pace" type="b">
       <default>true</default>

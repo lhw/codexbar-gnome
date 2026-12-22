@@ -7,7 +7,7 @@ const links = await import(
   GLib.filename_to_uri(GLib.build_filenamev([ROOT, "links.js"]), null)
 );
 const {
-  USAGE_URLS, STATUS_URLS, usageUrl, statusUrl, ADD_ACCOUNT_URL, INSTALL_URL,
+  USAGE_URLS, STATUS_URLS, usageUrl, statusUrl, ADD_ACCOUNT_URL,
   EXTENSION_REPO_URL, CLI_REPO_URL, FORK_ORIGIN_URL, FORK_ORIGIN_EXTENSION_URL, LICENSE_URL,
 } = links;
 
@@ -36,7 +36,7 @@ for (const [id, url] of Object.entries(USAGE_URLS)) {
 for (const [id, url] of Object.entries(STATUS_URLS)) {
   if (!isHttp(url)) bad.push(`status:${id}`);
 }
-for (const [name, url] of [["add", ADD_ACCOUNT_URL], ["install", INSTALL_URL]]) {
+for (const [name, url] of [["add", ADD_ACCOUNT_URL]]) {
   if (!isHttp(url)) bad.push(name);
 }
 check("no malformed URLs", bad, []);

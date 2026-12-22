@@ -5,7 +5,7 @@
 // provider pages that show the same information: the usage dashboard each
 // provider already exposes, and its status page.
 
-/** Usage dashboards, keyed by provider id from `codexbar usage` output. */
+/** Usage dashboards, keyed by provider id from the server's /usage rows. */
 export const USAGE_URLS = {
   codex: "https://chatgpt.com/codex/settings/usage",
   openai: "https://platform.openai.com/usage",
@@ -97,14 +97,11 @@ export const STATUS_URLS = {
 };
 
 // Where each provider's credentials are configured in codexbar. One page covers
-// all of them; the CLI owns the config format.
+// all of them; CodexBar owns the config format.
 export const ADD_ACCOUNT_URL = "https://github.com/steipete/CodexBar/blob/main/docs/configuration.md";
 
-// Only reachable when codexbar itself is missing, so this is the install hint.
-export const INSTALL_URL = "https://github.com/steipete/CodexBar#installation";
-
-// This extension's repository, and the two projects it stands on: the CLI it
-// reads, and the extension it was forked from.
+// This extension's repository, and the two projects it stands on: the server
+// it reads, and the extension it was forked from.
 export const EXTENSION_REPO_URL = "https://github.com/lhw/codexbar-gnome";
 export const CLI_REPO_URL = "https://github.com/steipete/CodexBar";
 export const FORK_ORIGIN_URL = "https://github.com/InledGroup/codexbar-gnome";
