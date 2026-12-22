@@ -5,7 +5,7 @@
 
 ### ⚠ BREAKING CHANGES
 
-* the extension no longer runs the codexbar CLI. Start `codexbar serve` and set its URL and token in Settings; the default is
+* the extension no longer runs the codexbar CLI. Start `codexbar serve` and set its URL and token in Settings; the default is `http://127.0.0.1:8080`.
 
 ### Features
 
